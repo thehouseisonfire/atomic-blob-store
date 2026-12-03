@@ -2,7 +2,23 @@
 set -euo pipefail
 
 root=$(mktemp -d)
-trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$root"' EXIT
+cleanup() {
+    python3 - "$root" <<'PYTHON'
+import os
+import shutil
+import stat
+import sys
+
+def remove_read_only(function, path, error):
+    if not isinstance(error[1], PermissionError):
+        raise error[1]
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+shutil.rmtree(sys.argv[1], onerror=remove_read_only)
+PYTHON
+}
+trap cleanup EXIT
 revision=$(sed -nE 's/^atomic-write-file-xplat = .*rev = "([0-9a-f]{40})".*/\1/p' Cargo.toml)
 test "${#revision}" -eq 40
 git clone --no-checkout https://github.com/thehouseisonfire/rust-atomic-write-file.git "$root/writer"
