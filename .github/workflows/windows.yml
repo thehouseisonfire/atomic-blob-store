@@ -14,6 +14,11 @@ on:
         required: false
         default: false
         type: boolean
+      comparison_only:
+        description: Run only the baseline comparison after qualifying identical store code
+        required: false
+        default: false
+        type: boolean
 
 env:
   CARGO_INCREMENTAL: 0
@@ -81,6 +86,7 @@ jobs:
           cargo -V | Tee-Object -FilePath $report -Append
 
       - name: Run required debug, release, feature, workspace, and lint validation
+        if: ${{ !inputs.comparison_only }}
         shell: bash
         timeout-minutes: 60
         run: |
@@ -122,6 +128,7 @@ jobs:
             --workspace --all-targets --all-features -- -D warnings
 
       - name: Repeat high-risk deterministic lifecycle and interruption cases
+        if: ${{ !inputs.comparison_only }}
         shell: bash
         timeout-minutes: 20
         run: |
@@ -157,6 +164,7 @@ jobs:
           done
 
       - name: Run randomized replacement interruption evidence campaign
+        if: ${{ !inputs.comparison_only }}
         shell: bash
         timeout-minutes: 150
         env:
@@ -176,6 +184,7 @@ jobs:
             -- --ignored --exact --nocapture 2>&1 | tee -a "$log"
 
       - name: Validate packaged blocking and Tokio consumers
+        if: ${{ !inputs.comparison_only }}
         shell: bash
         timeout-minutes: 15
         run: scripts/validate-prototype-packages.sh
