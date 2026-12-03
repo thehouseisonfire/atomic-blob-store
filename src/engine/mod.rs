@@ -171,15 +171,15 @@ pub struct StoreConfig {
     #[cfg(all(test, any(unix, windows)))]
     pub(crate) hook: Option<Arc<dyn Fn(TestStage) -> io::Result<()> + Send + Sync>>,
     #[cfg(all(test, windows))]
-    pub(crate) windows_move: Option<WindowsMoveOperation>,
+    pub(crate) windows_commit: Option<WindowsCommitOperation>,
     #[cfg(feature = "bench-instrumentation")]
     pub(crate) benchmark_events:
         Option<std::sync::mpsc::Sender<crate::bench_instrumentation::BenchmarkEvent>>,
 }
 
 #[cfg(all(test, windows))]
-pub(crate) type WindowsMoveOperation =
-    Arc<dyn Fn(&Path, &Path, u32) -> io::Result<()> + Send + Sync>;
+pub(crate) type WindowsCommitOperation =
+    Arc<dyn Fn(atomic_write_file_xplat::AtomicWriteFile) -> io::Result<()> + Send + Sync>;
 
 impl std::fmt::Debug for StoreConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -341,11 +341,11 @@ impl EngineHandle {
 
     #[cfg(all(test, windows))]
     #[allow(dead_code)]
-    pub(crate) fn open_with_test_windows_move(
+    pub(crate) fn open_with_test_windows_commit(
         root: impl Into<PathBuf>,
         namespace: impl AsRef<OsStr>,
         options: AtomicBlobStoreOptions,
-        windows_move: WindowsMoveOperation,
+        windows_commit: WindowsCommitOperation,
     ) -> Result<Self, AtomicBlobStoreError> {
         let root = root.into();
         let namespace = validate_namespace(namespace.as_ref())?;
@@ -355,7 +355,7 @@ impl EngineHandle {
         let max_concurrent_operations = options.max_concurrent_operations.get();
         let mut config =
             initialize_platform(root, namespace, format, maximum, max_concurrent_operations)?;
-        config.windows_move = Some(windows_move);
+        config.windows_commit = Some(windows_commit);
         Self::from_config(config)
     }
 

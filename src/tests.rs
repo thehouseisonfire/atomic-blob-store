@@ -1518,12 +1518,10 @@ async fn windows_complete_save_failures_have_phase_justified_states() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_move_failures_are_injected_at_the_native_call_boundary() {
+async fn windows_commit_adapter_preserves_errors_and_canonical_states() {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_SHARING_VIOLATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
-
     #[derive(Clone, Copy, Debug)]
     enum Destination {
         Absent,
@@ -1600,21 +1598,16 @@ async fn windows_move_failures_are_injected_at_the_native_call_boundary() {
             initial.close().await.unwrap();
         }
 
-        let operation = Arc::new(move |source: &Path, destination: &Path, flags: u32| {
-            let is_replacing = flags & MOVEFILE_REPLACE_EXISTING != 0;
-            let target_call = match expected_destination {
-                Destination::Absent => !is_replacing,
-                Destination::Present => is_replacing,
-            };
-            if !target_call {
-                return move_file(source, destination, flags);
-            }
-            if matches!(effect, Effect::MoveThenError) {
-                move_file(source, destination, flags)?;
+        let operation = Arc::new(move |writer: atomic_write_file_xplat::AtomicWriteFile| {
+            match effect {
+                Effect::None => {
+                    writer.keep_staging();
+                }
+                Effect::MoveThenError => writer.commit()?,
             }
             Err(io::Error::from_raw_os_error(error_code as i32))
         });
-        let store = AtomicBlobStore::open_with_test_windows_move(
+        let store = AtomicBlobStore::open_with_test_windows_commit(
             root.path(),
             "move-error",
             options(),

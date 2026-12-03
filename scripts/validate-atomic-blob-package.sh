@@ -16,41 +16,67 @@ run_logged() {
     "$@" 2>&1 | tee -a "${evidence_dir}/${log_name}.log"
 }
 
-package_dirty=()
-if [[ "${ATOMIC_BLOB_PACKAGE_ALLOW_DIRTY:-0}" == "1" ]]; then
-    package_dirty=(--allow-dirty)
-fi
-
-run_logged package cargo package --locked --no-verify "${package_dirty[@]}" \
-    --manifest-path "${manifest_path}" -p atomic-blob-store
-run_logged package-list cargo package --locked --list "${package_dirty[@]}" \
-    --manifest-path "${manifest_path}" -p atomic-blob-store
-
-metadata_parser='import json,sys; data=json.load(sys.stdin);'
-metadata_parser+=' print(next(p["version"] for p in data["packages"]'
-metadata_parser+=' if p["name"] == "atomic-blob-store"))'
-package_version="$(
-    cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest_path}" |
-        python3 -c "${metadata_parser}"
-)"
-crate_archive="${workspace_dir}/target/package/atomic-blob-store-${package_version}.crate"
-test -f "${crate_archive}"
-
-if grep -q '^docs/' "${evidence_dir}/package-list.log"; then
-    echo "package must not contain docs/ artifacts; move images to a URL or exclude them" >&2
-    exit 1
-fi
-archive_size="$(wc -c < "${crate_archive}")"
-if ((archive_size > 524288)); then
-    echo "package archive is ${archive_size} bytes; expected at most 512 KiB" >&2
-    exit 1
-fi
-
 temporary_root="$(mktemp -d)"
 trap 'rm -rf "${temporary_root}"' EXIT
 mkdir -p "${temporary_root}/package" "${temporary_root}/blocking/src" "${temporary_root}/tokio/src"
-tar -xzf "${crate_archive}" -C "${temporary_root}/package"
-package_source="../package/atomic-blob-store-${package_version}"
+
+if [[ -n "${ATOMIC_BLOB_PROTOTYPE_WRITER_SOURCE:-}" ]]; then
+    # Cargo cannot normalize an unpublished Git dependency into a registry
+    # dependency. Exercise the store source snapshot with the extracted writer.
+    run_logged store-source git -C "$workspace_dir" rev-parse HEAD
+    git -C "$workspace_dir" archive HEAD -- . ':!docs' | tar -xf - -C "${temporary_root}/package"
+    python3 - "${temporary_root}/package/Cargo.toml" "$ATOMIC_BLOB_PROTOTYPE_WRITER_SOURCE" <<'PYTHON'
+import json
+from pathlib import Path
+import re
+import sys
+
+manifest = Path(sys.argv[1])
+writer = Path(sys.argv[2]).resolve()
+assert (writer / "Cargo.toml").is_file()
+source, count = re.subn(
+    r"(?m)^atomic-write-file-xplat = \{.*\}$",
+    lambda _: f"atomic-write-file-xplat = {{ path = {json.dumps(writer.as_posix())} }}",
+    manifest.read_text(encoding="utf-8"),
+)
+assert count == 1
+manifest.write_text(source, encoding="utf-8")
+PYTHON
+    package_source="../package"
+else
+    package_dirty=()
+    if [[ "${ATOMIC_BLOB_PACKAGE_ALLOW_DIRTY:-0}" == "1" ]]; then
+        package_dirty=(--allow-dirty)
+    fi
+
+    run_logged package cargo package --locked --no-verify "${package_dirty[@]}" \
+        --manifest-path "${manifest_path}" -p atomic-blob-store
+    run_logged package-list cargo package --locked --list "${package_dirty[@]}" \
+        --manifest-path "${manifest_path}" -p atomic-blob-store
+
+    metadata_parser='import json,sys; data=json.load(sys.stdin);'
+    metadata_parser+=' print(next(p["version"] for p in data["packages"]'
+    metadata_parser+=' if p["name"] == "atomic-blob-store"))'
+    package_version="$(
+        cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest_path}" |
+            python3 -c "${metadata_parser}"
+    )"
+    crate_archive="${workspace_dir}/target/package/atomic-blob-store-${package_version}.crate"
+    test -f "${crate_archive}"
+
+    if grep -q '^docs/' "${evidence_dir}/package-list.log"; then
+        echo "package must not contain docs/ artifacts; move images to a URL or exclude them" >&2
+        exit 1
+    fi
+    archive_size="$(wc -c < "${crate_archive}")"
+    if ((archive_size > 524288)); then
+        echo "package archive is ${archive_size} bytes; expected at most 512 KiB" >&2
+        exit 1
+    fi
+
+    tar -xzf "$crate_archive" -C "${temporary_root}/package"
+    package_source="../package/atomic-blob-store-${package_version}"
+fi
 
 cat >"${temporary_root}/blocking/Cargo.toml" <<EOF
 [package]

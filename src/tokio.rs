@@ -141,11 +141,11 @@ impl AtomicBlobStore {
     }
 
     #[cfg(all(test, windows))]
-    pub(crate) async fn open_with_test_windows_move(
+    pub(crate) async fn open_with_test_windows_commit(
         root: impl Into<PathBuf>,
         namespace: impl AsRef<OsStr>,
         options: AtomicBlobStoreOptions,
-        windows_move: crate::engine::WindowsMoveOperation,
+        windows_commit: crate::engine::WindowsCommitOperation,
     ) -> Result<Self, AtomicBlobStoreError> {
         let root = root.into();
         let namespace = namespace.as_ref().to_owned();
@@ -153,11 +153,11 @@ impl AtomicBlobStore {
         std::thread::Builder::new()
             .name("atomic-blob-store-initialize".into())
             .spawn(move || {
-                let result = EngineHandle::open_with_test_windows_move(
+                let result = EngineHandle::open_with_test_windows_commit(
                     root,
                     namespace,
                     options,
-                    windows_move,
+                    windows_commit,
                 );
                 let _ = sender.send(result);
             })

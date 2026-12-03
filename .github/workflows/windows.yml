@@ -36,6 +36,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
@@ -176,7 +178,12 @@ jobs:
       - name: Validate packaged blocking and Tokio consumers
         shell: bash
         timeout-minutes: 15
-        run: scripts/validate-atomic-blob-package.sh
+        run: scripts/validate-prototype-packages.sh
+
+      - name: Compare the prototype with the baseline
+        shell: bash
+        timeout-minutes: 25
+        run: scripts/compare-windows-writers.sh
 
       - name: Upload native Windows validation evidence
         if: ${{ always() }}
@@ -185,4 +192,4 @@ jobs:
           name: atomic-blob-store-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-validation/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 90
