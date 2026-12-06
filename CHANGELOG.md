@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.3] - 2026-12-06 (release candidate)
 
 - Add a local-NTFS-qualified Windows evidence suite with native volume reports,
   deterministic save-phase failures, sharing and already-open-handle coverage,

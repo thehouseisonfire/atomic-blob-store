@@ -1,10 +1,8 @@
 # Release readiness
 
-The package remains independently versioned at `0.1.0`. On 2026-07-25,
-`cargo search atomic-blob-store` returned no match and `cargo info
-atomic-blob-store` reported that the package was absent from the crates.io
-index. This is a point-in-time availability check, not a reservation; only a
-successful publication reserves a name.
+The published package is `0.1.2`. This branch prepares `0.1.3` from
+`926f5751a6062c253f820eb3f0f105f68005426a` using the current in-tree
+Windows backend.
 
 Engineering readiness requires the formatting, feature, test, lint,
 documentation, package, dependency, terminology, compatibility-fixture, and
@@ -33,6 +31,35 @@ not substantiate the interruption contract. Stress timing does not prove that
 every kill overlapped `MoveFileExW`, and a successful Windows
 namespace-directory flush is an additional checked request, not a documented
 equivalent of Unix directory `fsync`.
+
+## Windows qualification before the latest dependency update
+
+Workflow [46993830152](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/46993830152)
+passed at `f8fe34d6f8b33d90b9bb5def474ec3594af1de25`. Both runners
+reported 80 qualified local fixed NTFS test roots and observed completed
+replacements with seed
+`6840335469060923678`.
+
+| Runner | Termination attempts | Completed replacements | Evidence |
+| --- | ---: | ---: | --- |
+| `windows-2022` | 10,000 | 2,704 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/46993830152/artifacts/15666442612) |
+| `windows-latest` | 2,000 | 553 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/46993830152/artifacts/15665523013) |
+
+The full release workflow still needs to qualify the `0.1.3` candidate
+with its current dependency lockfile.
+
+## 0.1.3 candidate validation
+
+The Linux workspace and blocking-only tests, Clippy, documentation,
+Rust 1.85 package build, and extracted blocking and Tokio consumer tests
+passed. The standard release script ran in dry-run mode. The release date
+in the changelog is provisional until the candidate has qualified.
+
+The rumqtt session-store adapter and downstream consumer suites passed
+against the extracted candidate on Linux at rumqtt revision
+`78a2eb078e48e84fdb02ef68a473384069862031`. This exercised MQTT 3.1.1
+and MQTT 5 checkpoint bytes, namespace isolation, and process restart
+and fault recovery. Independent maintainer feedback is tracked separately.
 
 ## 2026-08-13 Windows qualification evidence
 
