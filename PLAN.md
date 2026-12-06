@@ -1,159 +1,198 @@
-# Plan for the `atomic-write-file-xplat` fork
+# Product plan for `atomic-write-file-xplat`
 
-## Objective
+## Who should use it
 
-Create `atomic-write-file-xplat` as an explicitly identified, independently
-maintained fork of `atomic-write-file` 0.3.1. Preserve upstream Unix and WASI
-behavior, replace the generic Windows implementation with a reviewed native
-backend, and publish a reusable crate whose Windows behavior satisfies
-[`CONTRACT.md`](CONTRACT.md).
+Provide a synchronous Rust writer for replacing one file in a trusted directory.
+A caller can stream a configuration snapshot, generated index, or checkpoint
+through `std::io::Write`, finish validating it, and explicitly publish it. On
+failure, the caller can distinguish a write that never reached publication, an
+uncertain publication, and a published file whose directory sync failed. The
+Windows backend comes with a native NTFS contract and reproducible evidence.
 
-The first independent release is `0.1.0`. The package name is
-`atomic-write-file-xplat`; consumers may rename the dependency in `Cargo.toml`
-if they want to retain the `atomic_write_file` import in existing source.
+The useful combination is **streaming, a documented sync sequence, and
+actionable recovery across platforms**. Custom staging names help applications
+that already own a recovery protocol. They are an advanced option, not a
+requirement for ordinary callers.
 
-## 1. Establish the fork
+| Existing option | When it fits | What the proposed crate must add |
+| --- | --- | --- |
+| [`atomic-write-file` 0.3.1](https://docs.rs/atomic-write-file/0.3.1/atomic_write_file/) | An upstream-compatible writer, particularly when the existing Unix backend already meets the application's needs | A qualified Windows backend and structured publication and sync failures |
+| [`tempfile::NamedTempFile`](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html) | An application wants to own the sync and recovery sequence and use an existing persistence primitive | A complete default sequence, a consistent publication outcome, and explicit recovery guidance |
+| [`atomicwrites`](https://docs.rs/atomicwrites/latest/atomicwrites/) | A callback-based writer with a choice of overwrite policies is a good fit | A writer the caller can hold across streaming validation, with outcome and staging information that drive recovery |
 
-1. Fork the upstream repository at the `0.3.1` release tag, retaining Git
-   history where practical.
-2. Rename the Cargo package, repository metadata, badges, documentation links,
-   and release artifacts to `atomic-write-file-xplat`.
-3. Set the independent version to `0.1.0` and retain Rust 2024 with an MSRV of
-   Rust 1.85 or newer.
-4. Preserve the upstream BSD-3-Clause license, copyright notice, contributor
-   history, and changelog. Add a prominent README section stating that the
-   project is an independent fork of Andrea Corbellini's
-   `atomic-write-file`, identifying upstream 0.3.1 as its baseline.
-5. Record the reasons for the fork: upstream is intentionally feature-stable,
-   while this project needs a specified and natively tested Windows backend.
-   Do not imply endorsement by the upstream maintainer.
-6. Copy `CONTRACT.md` into the fork and link it from the crate-level docs and
-   README as the normative Windows contract.
+Treat the name and standalone fork as working choices. Prototype the contract
+and offer upstream the generally useful improvements if there is a viable
+integration path. Reuse an existing crate if it can provide equivalent
+semantics and evidence with less maintenance. Publish independently only after
+an independent consumer demonstrates value and a maintainer accepts ownership.
+Keep the store's current backend if neither route meets those conditions.
 
-Exit criterion: package metadata, licensing, attribution, repository naming,
-and documentation consistently identify an independent fork, and
-`cargo package --list` contains all required license and contract files.
+## Scope of the first release
 
-## 2. Preserve upstream behavior
+- Replace or create one ordinary file with a single publication operation
+  within its filesystem. Stream data without buffering the whole file.
+- Provide explicit commit and discard, best-effort cleanup when a live writer
+  is dropped, and an advanced option for a caller-owned sibling staging name.
+- Qualify the Unix behavior on native Linux and macOS and the Windows behavior
+  on local fixed NTFS. Report the tested OS and filesystem combinations. If
+  upstream WASI support is retained, report its build and runtime coverage
+  separately and limit its claims to that evidence. Cross-compilation checks
+  availability only.
+- Keep a Tokio-free default dependency graph and choose the backend by target.
+  Applications can run the synchronous writer on their existing workers.
+- Defer create-only publication, metadata merging, automatic retries, async
+  facades, recovery-directory scanning, and support claims for remote or
+  unqualified filesystems. Transactions, locking, compare-and-swap, and hostile
+  directory protection are outside this contract.
 
-1. Import the upstream 0.3.1 source, tests, feature flags, Unix implementations,
-   WASI/generic behavior, examples, and crash-test harness without semantic
-   changes.
-2. Keep `AtomicWriteFile`, `OpenOptions`, `Directory`, the standard I/O trait
-   implementations, `commit`, and `discard` source-compatible. Document the
-   Windows contract's one semantic restriction: cloned staging handles must be
-   closed before commit because staging is exclusive.
-3. Keep platform selection target-based. Do not add `windows`, `unix`, or
-   `wasi` Cargo features.
-4. Run upstream tests on Linux, macOS, Windows, and WASI before adding the new
-   backend, recording any baseline failures separately from fork changes.
+## API and recovery
 
-Exit criterion: existing upstream examples compile after changing only the
-dependency package/import name, and Unix/WASI behavior has no intentional
-regression.
+Start with a small surface. These are proposed names to validate with consumers.
 
-## 3. Add the reusable API extensions
+The ordinary path should be short enough for a downstream crate to use
+directly. For example, a checkpoint writer can stream bounded input into
+staging, then verify its length before publishing. Returning early drops the
+writer.
 
-1. Add public `CommitOutcome::{NotCommitted, Unknown}` and a public
-   `CommitError` that owns the underlying `io::Error`, outcome, and staging
-   path. Provide accessor methods, `Display`, `Error::source`, and conversion to
-   `io::Error`.
-2. Add `AtomicWriteFile::commit_detailed(self) -> Result<(), CommitError>`.
-   Implement the existing `commit() -> io::Result<()>` by calling the detailed
-   method and converting its error without losing the downcastable source.
-3. Add
-   `OpenOptions::open_with_temporary_name(&self, destination, temporary_name)`.
-   Validate that the name is one non-empty normal component and create it in
-   exactly the destination's directory. Reject absolute paths, prefixes,
-   separators, `.` and `..` before attempting filesystem mutation.
-4. Make both default and explicit staging paths available to detailed commit
-   failures. Keep default temporary names compatible with upstream unless a
-   platform requirement forces a documented change.
-5. Audit finalization state so a failed pre-commit flush is reported as
-   `NotCommitted`, Drop remains safe, and cleanup does not erase diagnostic
-   state needed to understand an unknown outcome.
-6. Document compatibility behavior, including how callers using only
-   `commit()` see an ordinary `io::Error` and how advanced callers recover the
-   detailed error.
+```rust
+use atomic_write_file_xplat::AtomicWriteFile;
+use std::{io, path::Path};
 
-Exit criterion: old source usage remains valid, explicit staging names cannot
-escape the destination directory, and every commit error carries a tested
-outcome classification.
+fn save_checkpoint(path: &Path, source: impl io::Read, size: u64) -> io::Result<()> {
+    let limit = size
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "checkpoint too large"))?;
+    let mut staged = AtomicWriteFile::open(path)?;
+    let mut bounded = io::Read::take(source, limit);
+    if io::copy(&mut bounded, &mut staged)? != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint size mismatch",
+        ));
+    }
+    staged.commit()
+}
+```
 
-## 4. Implement the native Windows backend
+The caller supplies a size within its application limits and validates any
+content-specific invariants before commit.
 
-1. Add a `cfg(windows)` implementation instead of routing Windows through the
-   generic backend. Add `windows-sys` only under the Windows target with the
-   minimum required Foundation, Security, and FileSystem features.
-2. Implement UTF-16 extended-path conversion without lossy string conversion.
-   Preserve device/verbatim prefixes, translate local and UNC paths correctly,
-   and NUL-terminate buffers passed to Win32.
-3. Create staging files using `CreateFileW`, `CREATE_NEW`, no sharing,
-   `FILE_FLAG_WRITE_THROUGH`, and read access only when requested. Retry only
-   collisions generated by the default name generator; surface collisions for
-   explicit names.
-4. On commit, flush the staging handle with `FlushFileBuffers`, close it, and
-   invoke `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING |
-   MOVEFILE_WRITE_THROUGH`. Never enable cross-volume copy fallback.
-5. Implement discard and Drop cleanup using native deletion with precise Win32
-   error conversion.
-6. Classify every error before `MoveFileExW` as `NotCommitted`. Maintain a small
-   reviewed allowlist of replacement errors that Win32 documents as leaving the
-   destination unchanged; classify every other replacement failure as
-   `Unknown`.
-7. Do not add directory flushing, metadata merging, automatic sharing-violation
-   retries, filesystem rejection, reparse-point defense, or cross-process
-   locking in this release.
-8. Add safety comments for every unsafe call and keep path and handle ownership
-   explicit so each handle closes exactly once on all return paths.
+| Operation | Expected behavior |
+| --- | --- |
+| `AtomicWriteFile::open(path)` / `OpenOptions::open(path)` | Open staging for an ordinary single-file update. The destination retains its previous state. |
+| `Write` | Write directly to staging. The caller must finish any outer buffering and check its errors before commit. `Write::flush` alone neither publishes nor gives the commit durability contract. |
+| `commit(self) -> io::Result<()>` | Complete the platform sync and publication sequence. Return the original I/O error on failure, including its kind and any raw OS code. Callers using this method should inspect the destination before retrying. |
+| `commit_detailed(self) -> Result<(), CommitError>` | Expose the failure phase, publication outcome, original I/O error, and a staging path when a name was assigned and may still exist. |
+| `discard(self) -> io::Result<()>` | Release the writer and attempt removal of its staging entry. Report observable cleanup failures. |
+| `OpenOptions::open_with_staging_name(path, component)` | Advanced naming override. Exclusively create a validated, distinct sibling or report the error. Only a collision from the create operation returns `AlreadyExists` for caller retry. |
 
-Exit criterion: implementation review can map every statement in
-`CONTRACT.md` to code and a native test, with no undocumented durability claim.
+A detailed error should expose borrowed accessors and a consuming conversion
+back to the original `io::Error`. Implement `Display` and `Error::source`.
+Wrapping it in a newly constructed `io::Error` loses the outer
+`raw_os_error()`, so applications wanting both views should use the detailed
+method. Design the public error types to permit adding phases later.
 
-## 5. Test the contract
+| Publication outcome | Meaning at the failure boundary | Caller response |
+| --- | --- | --- |
+| `NotPublished` | Known to have failed before publication, such as a staging sync failure | Retry from the input or inspect owned staging. Never assume the staging bytes are complete. |
+| `Unknown` | Publication was attempted and this failure cannot establish its result | Reopen the destination under application coordination before deciding whether to try again. Retain any remaining staging for inspection. |
+| `Published` | Publication succeeded and a subsequent step failed, such as Unix parent-directory sync | The new file was installed. Handle the sync failure as a persistence problem and inspect current state if needed. |
 
-Add unit and native integration coverage for:
+The outcome describes this call, not the state after an independent writer
+acts. Record phases at actual backend boundaries, including preparation of
+named staging, staging sync, publication, and parent sync. Return
+`NotPublished` after a failed publication call only when the backend and
+operating environment establish that result. An OS error name or a pre-call
+check is insufficient evidence.
 
-- creating a previously absent destination and replacing an existing file;
-- read, write, vectored I/O, seek, metadata access, and underlying file access;
-- default and explicit staging names, collisions, invalid names, discard, and
-  best-effort Drop cleanup;
-- process interruption during writing, before flush, before replacement, and
-  immediately after replacement, accepting only the contract's state table;
-- detailed error outcome, source, staging path, and compatibility conversion;
-- an old destination handle continuing to read old contents after commit and a
-  new open reading new contents;
-- incompatible sharing modes producing a visible sharing violation without an
-  implicit retry;
-- a cloned staging handle preventing commit until closed, as required by the
-  exclusive-staging contract;
-- relative, absolute, extended-length, UNC-local, and non-Unicode paths where
-  supported by the runner;
-- replacement of symlinks/reparse points according to the documented trust
-  boundary;
-- default non-preservation of destination metadata; and
-- no temporary-name collision between concurrent writers.
+### Staging ownership and metadata
 
-The native atomicity and interruption suite must assert that its test volume is
-local NTFS. Tests on any other filesystem may exercise functionality but must
-not be accepted as contract evidence.
+Acquire cleanup ownership only after exclusive creation succeeds. On ordinary
+Drop or explicit discard, close the owned file and remove only its staging
+entry. A deliberate keep operation or policy may be needed for consumers with
+an existing recovery protocol. Prototype the smallest such API with the blob
+store and the independent consumer before stabilizing it. It must explicitly
+relinquish automatic cleanup without implying publication or persistence.
+After an ambiguous commit failure, suppress automatic cleanup and report the
+attempted staging path if one was assigned. A diagnostic path is neither a
+proof of existence nor a capability to safely delete a later occupant. Ship
+examples that coordinate with writers before inspecting or removing abandoned
+entries. A cleanup error must not replace the primary write or commit failure.
 
-## 6. CI and release gates
+Treat replacement as installing a new file object. State the creation
+permissions and inherited metadata for each backend. Reuse Unix mode and
+ownership controls where needed, and test effective creation mode and umask.
+The store must be able to request mode `0o600` with destination mode and owner
+preservation disabled. For security-sensitive files, users need a staging
+directory with appropriate permissions or ACLs from the start.
 
-1. Retain upstream Linux, macOS, WASI, feature-combination, Clippy, rustfmt,
-   documentation, and Linux crash-test jobs.
-2. Add required Windows jobs on `windows-2022` and a manually dispatched or
-   scheduled `windows-latest` compatibility job.
-3. Record Windows version, volume type, and relevant path capability in test
-   artifacts. Run interruption tests repeatedly to expose timing-dependent
-   failures.
-4. Add packaged downstream consumers for the default API and for
-   `commit_detailed` plus explicit staging names.
-5. Require `cargo check --locked --all-targets`, all tests, rustfmt, Clippy with
-   warnings denied, docs, license checks, and `cargo package` verification.
-6. Publish `0.1.0` only after all required jobs pass. Tag the exact commit and
-   use that released version for the `atomic-blob-store` migration.
+Audit upstream's public file access, handle cloning, directories, seek,
+custom flags, and convenience traits before deciding which to expose. Keep
+source compatibility on the upstream contribution route. On an independent
+route, start with the operations consumers need and document intentional
+differences. In particular, a raw or cloned writable handle can bypass
+finalization, and on Windows a live clone can also prevent rename. Avoid making
+these escape hatches part of the core portable API.
 
-Release acceptance requires native NTFS old-or-new interruption evidence,
-source-compatible upstream examples, successful packaged consumers, and no
-regression in upstream Unix or WASI tests.
+## Backend implementation and review
+
+1. **Audit and prototype.** Record the exact source revision, licensing,
+   inherited tests, dependency graph and MSRV. For reused code, retain its
+   required license, attribution, and applicable history and notices. If
+   forking upstream, identify the baseline and keep reviewable upstream
+   history. Demonstrate the ordinary caller path and recovery matrix before
+   committing to a public fork.
+2. **Preserve proven Unix machinery.** Retain directory-relative operations
+   and the file-sync, rename, parent-sync sequence. Upstream 0.3.1 already
+   syncs the parent after rename. Preserve that phase and report its failure
+   as `Published`. If keeping the Linux unnamed path, track the staging name
+   from the moment it is linked, including on failure of the subsequent sync.
+   Keep the upstream post-link sync for that path. An explicit name needs
+   named exclusive creation from the start. Report no path for an unnamed
+   file that never acquired a name. [Upstream Unix implementation](https://docs.rs/crate/atomic-write-file/0.3.1/source/src/imp/unix/mod.rs)
+3. **Start Windows from the qualified store sequence.** Keep exclusive
+   creation, per-write write-through, final staging flush, handle release,
+   and the current create-then-replace call sequence as the first baseline.
+   Consider single-call replacement or removing per-write write-through only
+   as separately measured and qualified changes. Implement the pathname and
+   ownership requirements in [the Windows contract](CONTRACT.md). Prefer
+   standard library operations where their behavior satisfies the contract,
+   and keep any required unsafe calls behind a narrow target-specific backend.
+4. **Test at the syscall boundary.** Provide a private deterministic seam in
+   the writer's own tests. Keep production dispatch static. Inject failures
+   before publication, at publication with and without a simulated move, and
+   after successful publication. Store tests inject the corresponding
+   results at the private writer-adapter boundary. Native end-to-end tests
+   still exercise the real packaged writer.
+
+## Evidence and go/no-go
+
+1. Demo a normal caller that streams a snapshot and commits without
+   platform-specific code. Independently exercise a real application other
+   than the blob store with the packaged API, including a failure and
+   recovery scenario. Record what code the application can remove and resolve
+   feedback that would otherwise require its own platform-specific workaround.
+2. Test lifecycle and namespace invariants on native runners. Include absent
+   and existing destinations, reader observations, process termination around
+   write and publication, discard and collision ownership, permissions,
+   buffering failures, and the full publication/error matrix. Use both
+   ordinary and caller-owned staging names wherever the same claim applies.
+3. Qualify Windows using [the Windows contract](CONTRACT.md) on the pinned
+   Windows runner and a current compatibility runner. Publish the exact
+   commit, packaged version, toolchains, actual test volumes, commands,
+   phase counts and reproduction data. Keep durable access to the release
+   evidence beyond the routine CI artifact retention period. Document
+   separately any process termination, system crash or power-loss testing.
+4. Verify that the package builds for real downstream consumers on the
+   declared MSRV with locked CI dependencies and a fresh resolution. Exercise
+   both basic and detailed APIs, target-specific dependency graphs,
+   formatting, lint, docs, package contents and applicable licenses. Compare
+   dependencies and sustained small and streamed-write performance to the
+   corresponding existing implementation on disclosed workloads. Define an
+   acceptable regression with the consumers before using the result to decide
+   adoption. Make performance claims only with measurements.
+5. Publish `0.1.0` only if the independent package route passes the evidence
+   and consumer gates and has owners for CI, platform behavior, security
+   response and upstream tracking. A registry release and a green package
+   build are inputs to [store adoption](MIGRATION.md), which has its own
+   compatibility and qualification gates.

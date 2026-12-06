@@ -1,215 +1,136 @@
-# Migration to `atomic-write-file-xplat`
+# Adopting a reusable atomic writer in atomic-blob-store
 
-## Objective
+Adopt the writer only after it demonstrates an independent use case and
+matches the store's save behavior. [PLAN.md](PLAN.md) defines the product and
+publication gates. [CONTRACT.md](CONTRACT.md) defines the proposed Windows
+writer contract. This document defines the store's integration and how to
+decide whether it is ready to ship.
 
-Migrate `atomic-blob-store` from the upstream Unix-only dependency plus its
-in-tree Windows save implementation to `atomic-write-file-xplat` 0.1. Preserve
-the public API, V1 envelope, platform behavior, lifecycle, cancellation rules,
-Windows staging names, stale cleanup, and observable error model wherever the
-new dependency provides the underlying operation.
+## 1. Establish the current baseline
 
-The migration starts only after the fork has satisfied [`PLAN.md`](PLAN.md),
-published version `0.1.0`, and demonstrated the Windows behavior in
-[`CONTRACT.md`](CONTRACT.md).
+Capture the store revision, lockfile, dependency graph, packaged consumer
+results, and native evidence. Use the [release runbook](RELEASE.md) and
+[Windows evidence checklist](TODO.md). Record the actual Windows call sequence
+and staging states for complete and streaming saves. Compare small complete
+writes and sustained streaming saves on the same local filesystem with the
+same toolchain and sync policy.
 
-## Feasibility and contract cautions
+The baseline can qualify a release of the current store independently of this
+work. Prototyping may use an exact development revision. A shipping migration
+requires a released dependency with the behavior and evidence reviewed below.
 
-The migration is feasible because the current complete and streaming save
-paths already share the abstraction the fork provides: the store owns envelope
-encoding and streams bytes into a same-directory writer, while the atomic-file
-layer owns staging synchronization and replacement. It is not a safe dependency
-substitution unless the fork first provides explicit staging names and detailed
-commit outcomes.
+## 2. Integrate at the save boundary
 
-Treat the following as migration gates rather than optional cleanup:
+Add a small private adapter for opening a writer, handling write/validation
+failures, and finalizing a save. Start with the Windows backend, where the
+dependency replaces the most in-tree code. Move Unix only when the candidate
+matches the current permission policy, directory-relative behavior, and sync
+sequence. A Windows-only adoption is a valid endpoint if changing Unix offers
+little value or weakens proven semantics.
 
-- Preserve the exact Windows save staging name. It is documented format and is
-  recognized by the public stale-cleanup operation.
-- Preserve the staging path after failures whose replacement outcome is
-  unknown. Cleanup must not erase evidence or cause the store to report a
-  definitely-uncommitted result incorrectly.
-- Close every staging handle before replacement. The store currently does not
-  clone these handles; the migration must not introduce clones that can turn
-  commit into a sharing violation.
-- Keep clear, quarantine, cleanup, timestamp refresh, and namespace-directory
-  synchronization in this crate. They are not atomic-writer responsibilities.
-- Do not strengthen the public Windows guarantee merely because replacement
-  moved behind a dependency. The defensible evidence remains local NTFS native
-  testing, and `MoveFileExW` does not document universal atomic replacement for
-  all Windows filesystems and interruption modes.
-- Keep the Windows directory flush as a checked store-level operation only.
-  Do not describe it as a documented equivalent of Unix directory `fsync` or
-  make the fork's atomicity contract depend on it.
-- Preserve conservative public error behavior: callers must reload after any
-  atomic commit error even if the fork can internally classify some failures as
-  definitely not committed.
+- Keep envelope generation and validation in the store. Complete saves write
+  header, payload, and checksum. Streaming saves use the existing bounded
+  envelope writer and reach commit only after the length and EOF checks and
+  the existing input-complete transition. The writer does not own scheduling
+  or cancellation.
+- On Windows, generate the existing
+  `<canonical>.tmp-v1.save.<64 lowercase hex>` name and pass only that
+  component to the writer. Join against the resolved destination parent in
+  the writer. Verify that every [valid V1 suffix](FORMAT.md#paths-and-owned-names)
+  fits its naming profile. Retry only a collision reported by exclusive
+  staging creation. Never retry from a write or finalization error or
+  remove a file that another operation already owned.
+- Preserve the existing staging-state expectations. On Windows, write or
+  sync failures in complete saves may leave owned staging. For streaming
+  input, write or staging-sync failures and cancellation before input
+  completion, attempt to discard owned staging without masking the primary
+  error. Once input is complete, the accepted stream can still commit after
+  caller cancellation. If finalization is blocked after staging sync and
+  before publication, or the move reports an error, retain any surviving
+  staging as the current store does. Compare the exact deterministic and
+  interruption cases before changing any expectation. Treat changes to
+  ordinary cleanup behavior as a separate reviewed change.
+- After successful Windows publication, continue calling the store's
+  checked namespace-directory flush and report its failures as post-commit.
+  Keep clear, quarantine, their timestamp and sync behavior, inspection,
+  and age-gated cleanup in the store. Keep the native helpers and
+  dependencies those operations still use.
+- On Unix, preserve mode `0o600` as filtered by umask and explicitly
+  disable destination mode and owner preservation. The existing Unix
+  dependency already syncs the parent directory after rename. Require
+  equivalent sync in the replacement backend, without adding a second sync
+  in the store. Default Unix staging names remain dependency-owned.
 
-Migration acceptance includes the stronger tests in [`TODO.md`](TODO.md), not
-only the current before/after replacement interruption hooks.
+## 3. Preserve observable failures
 
-## Preserved behavior
+Use detailed writer errors internally where needed. Convert to the original
+`io::Error` when filling the store's public error so `kind()` and
+`raw_os_error()` retain their meaning.
 
-The migration must not change:
+| Failure boundary | Existing store mapping to preserve |
+| --- | --- |
+| Staging open and exclusive creation | `Io` with `OpenAtomicWriter` |
+| Envelope emission or Windows staging flush | `Io` with `WriteEnvelope` |
+| Windows move or Unix commit failure, including Unix parent sync | `AtomicCommit` |
+| Store-specific Windows directory open or flush after publication | `Io` with `SyncNamespaceDirectory` |
 
-- `BlockingAtomicBlobStore` or the feature-gated Tokio facade;
-- key hashing, configured filename suffixes, namespace layout, or V1 envelope
-  bytes and immutable fixtures;
-- size validation, streaming chunking, CRC32C validation, or fail-closed reads;
-- per-key FIFO scheduling, operation limits, close/flush lifecycle, or accepted
-  work's cancellation behavior;
-- `.tmp-v1.save.<64-hex>`, `.tmp-v1.clear.<64-hex>`, and
-  `.quarantine-v1.<64-hex>` Windows names;
-- the age-gated, store-owned Windows cleanup API and `CleanupReport` semantics;
-- clear, quarantine, inspection, and their post-rename ambiguity behavior;
-- the absence of Tokio from a default blocking-only consumer; or
-- the existing public `AtomicBlobStoreError` variants and operation labels.
+Source I/O, early EOF, extra input, and cancellation continue to follow their
+current rules. Keep the reload guidance for every `AtomicCommit` error.
+Use the dependency outcome to manage staging ownership and test internal
+behavior. The public store error variant remains the same even when the
+writer distinguishes pre-publication, ambiguous, and post-publication errors.
 
-No Unix or Windows Cargo features will be introduced. Target `cfg` continues to
-select platform code.
+## 4. Move tests with the responsibilities
 
-## 1. Change dependency routing
+The dependency owns deterministic syscall injection, staging ownership and
+path validation, publication outcome tests, and its own native interruption
+qualification. Place store-only injected failures at the private adapter
+boundary or at existing store stages. Keep native integration runs wired to
+the real dependency. Avoid a production dependency feature that exposes
+mock syscalls. Before removing an old test, identify which new test verifies
+its original assertion and which layer owns it.
 
-1. Replace the Unix-only `atomic-write-file` dependency with
-   `atomic-write-file-xplat = "0.1"` under
-   `cfg(any(unix, windows))` and update the lockfile.
-2. Retain `windows-sys`: clear, quarantine, timestamp refresh, owned-file
-   deletion, namespace synchronization, and Windows path helpers still need
-   native APIs.
-3. Retain `getrandom` for store-owned 64-character identifiers used by save,
-   clear, and quarantine.
-4. Confirm that the packaged crate resolves the released registry dependency,
-   not a workspace path or unpinned Git checkout.
+- Exercise complete and streaming create and replacement through both
+  facades. Compare exact canonical paths and bytes using the immutable V1
+  fixtures, including reads of pre-migration data. Verify that switching
+  builds requires no rewrite.
+- Exercise source failure, early EOF, trailing input, cancellation before and
+  after acceptance, staging/write/flush errors, both outcomes of ambiguous
+  publication, and Windows post-publication namespace sync failures. Reopen
+  via a fresh store to verify canonical state. Confirm raw native error
+  codes are observable wherever they were before.
+- Check exact Windows staging names, collisions without consuming input,
+  and that aged staging from either build is recognized by the other.
+  Check that recent and unrelated files survive cleanup, as do clear and
+  quarantine entries wherever the existing cleanup rules require it.
+- Preserve native interruption, sharing, mapping, extended-path and
+  non-Unicode coverage. Run the post-migration store soak on qualified
+  local NTFS for the exact candidate commit, including both Windows runners.
+  Use the dependency's native evidence for its own failure claims. The
+  store soak additionally validates V1 envelopes, stream acceptance and
+  store-level namespace handling.
+- Run per-key FIFO, cross-key progress, flush and close, model tests, and
+  packaged blocking and Tokio consumer suites. On Unix also verify
+  permissions and post-rename sync error handling.
+- Run the standard [repository validation commands](AGENTS.md#build-test-and-development-commands).
+  Verify Rust 1.85 with the store's lockfile and with independently resolved
+  package consumers. Check the target dependency graphs and that the
+  blocking-only package still excludes Tokio.
 
-Acceptance: blocking and Tokio dependency graphs contain one atomic-write
-implementation, and the blocking graph still excludes Tokio.
+## 5. Decide whether to ship
 
-## 2. Migrate save operations
+Review the diff alongside the writer's packaged-consumer evidence and the
+store's native qualification and baseline comparison. Adoption should remove
+save-specific platform code and give the store a supported recovery contract.
+If the adapter still has to reproduce the writer's native workflow, the
+resulting dependency offers little leverage. Hold adoption if compatibility,
+evidence, maintenance ownership, or the agreed performance criteria fall
+short.
 
-1. Keep envelope construction and streaming validation in
-   `atomic-blob-store`. The fork receives bytes through its `Write`
-   implementation and must not know about blob headers, payload lengths, or
-   checksums.
-2. On Unix, replace imports with the fork's compatible API and retain the
-   current writer options, permission behavior, test hooks, and explicit
-   namespace synchronization performed by the store.
-3. On Windows, generate the current random identifier and exact
-   `<canonical>.tmp-v1.save.<identifier>` component. Open the writer with
-   `OpenOptions::open_with_temporary_name`. Retry only an `AlreadyExists`
-   collision with a newly generated identifier.
-4. For complete saves, write header, payload, and checksum to the writer. For
-   streaming saves, pass the same writer into the existing bounded receiver and
-   envelope-writing path.
-5. Invoke `commit_detailed` only after envelope writing and stream completion
-   succeed. Continue calling the store's `sync_windows_directory` after a
-   successful commit so the migration does not silently weaken existing
-   observable behavior.
-6. On input, stream, validation, or pre-commit failures, call `discard` when a
-   cleanup error can be represented without hiding the primary error. Otherwise
-   retain the primary error and rely on Drop plus stale cleanup, matching the
-   present best-effort policy.
-
-Acceptance: complete and streaming saves produce byte-identical envelopes,
-replace an existing blob old-or-new, and retain the exact documented Windows
-staging format.
-
-## 3. Preserve errors and test hooks
-
-1. Map writer-open failures to `OpenAtomicWriter`, envelope writes and staging
-   flush failures to `WriteEnvelope`, and detailed replacement failures to the
-   existing `AtomicCommit` error.
-2. Do not expose `CommitOutcome` through a new public blob-store error in this
-   migration. The existing public documentation already treats every atomic
-   commit error as ambiguous; preserve that conservative rule even when the
-   dependency reports `NotCommitted` internally.
-3. Retain the detailed error as the source where the existing error type permits
-   it, so diagnostics can identify the Win32 failure without changing matching
-   behavior for callers.
-4. Keep current test stages around envelope creation, writer open, during
-   writing, before commit, simulated commit error, after commit, and namespace
-   synchronization. Place hooks in the store wrapper; do not add blob-specific
-   hooks to the reusable fork.
-5. Preserve the current distinction between a successfully committed rename
-   followed by namespace-sync failure and a replacement failure.
-
-Acceptance: existing error-pattern tests pass unchanged, and injected failures
-at every stage leave only the states currently permitted by the store.
-
-## 4. Remove only superseded Windows code
-
-After both save paths use the fork:
-
-1. Remove the in-tree Windows staging-file creators and their duplicated
-   `FlushFileBuffers` write logic.
-2. Remove save-specific direct `MoveFileExW` replacement code and constants.
-3. Keep shared wide-path conversion or move it only if all remaining clear,
-   quarantine, cleanup, timestamp, deletion, and namespace-sync callers are
-   accounted for.
-4. Keep `move_file`, `delete_file`, `refresh_windows_clear_age`,
-   `sync_windows_directory`, owned-name recognition, and cleanup until a
-   separate reviewed change replaces each use.
-5. Do not migrate clear or quarantine into the fork: they are blob-store
-   lifecycle operations rather than atomic file writing.
-
-Acceptance: no duplicated Windows save/replace implementation remains, while
-clear, quarantine, cleanup, and namespace synchronization retain their current
-native paths.
-
-## 5. Documentation updates
-
-1. Update crate-level documentation and README to say that both Unix and
-   Windows saves use `atomic-write-file-xplat`, with Windows using its native
-   exclusive staging and write-through replacement backend.
-2. Keep the current old-or-new process-interruption language and hardware,
-   network-filesystem, reparse-point, and cross-process limitations, but qualify
-   Windows behavior as a local-NTFS test-backed engineering expectation rather
-   than a universal Win32 guarantee.
-3. Keep `FORMAT.md` staging names unchanged. Clarify that the store supplies the
-   Windows save staging component through the fork's explicit-name API, while
-   Unix temporary names remain dependency-owned and unparsed.
-4. Add the fork contract and migration completion evidence to `RELEASE.md`.
-5. Update `CHANGELOG.md` only if the dependency change alters a user-visible
-   platform guarantee or error source; do not claim a format migration.
-
-## 6. Verification and acceptance
-
-Run the repository's full validation set:
-
-```text
-cargo check --locked --workspace --all-targets
-cargo test --locked --workspace --all-features
-cargo test --locked -p atomic-blob-store --no-default-features
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo doc --locked -p atomic-blob-store --no-deps
-scripts/validate-atomic-blob-package.sh
-python3 scripts/check-markdown-links.py
-```
-
-Add or adapt regression coverage for:
-
-- byte-for-byte V1 fixture compatibility on both facades;
-- absent and replacement saves through complete and streaming APIs;
-- early input, trailing input, cancellation, writer failure, and commit failure;
-- exact Windows save staging names and removal by stale cleanup;
-- preservation of recent files, unrelated files, clear staging, and per-entry
-  cleanup failures;
-- child-process interruption before/during writing, before commit, after
-  commit, during clear, and after quarantine rename;
-- extended-length, relative, and non-Unicode Windows roots;
-- existing-reader and sharing-violation behavior inherited from the fork;
-- same-key FIFO execution, cross-key concurrency, flush barriers, close, and
-  dropped Tokio operation behavior;
-- package consumers for blocking-only and Tokio builds; and
-- absence of Tokio and unnecessary Windows dependencies from unsupported
-  target graphs.
-
-Native Windows release evidence must run on `windows-2022` and, before release,
-the manually dispatched `windows-latest` compatibility job. The save
-interruption suite must confirm a local NTFS test volume and accept only a
-complete old or complete new canonical blob plus staging states documented by
-the store.
-
-Migration is complete only when all existing tests and package checks pass,
-new dependency-specific regressions pass, immutable fixtures are unchanged,
-and a diff review confirms that no public feature or documented Windows staging
-behavior was accidentally removed.
+Keep the integration in a focused change that can be reverted independently
+of unrelated cleanup. Use the released registry dependency and record its
+exact validated version, qualification commit, artifacts and relevant
+trade-offs in [RELEASE.md](RELEASE.md). Update the crate docs, README, format
+documentation and changelog to reflect the platform routing and observable
+behavior that actually shipped. Preserve the existing V1 identity so a
+pre-migration build remains a rollback path. There is no data migration.

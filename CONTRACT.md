@@ -1,220 +1,174 @@
-# Windows contract for `atomic-write-file-xplat`
+# Proposed Windows contract for the atomic file writer
 
-This document defines the intended Windows contract for
-`atomic-write-file-xplat`, an independent fork of `atomic-write-file`. Normative
-terms such as **must**, **must not**, **should**, and **may** describe behavior
-that the implementation and its tests are required to uphold.
+This is the acceptance contract for the writer proposed in [PLAN.md](PLAN.md).
+It describes the Windows behavior the package must substantiate before
+release. The blob store's current backend has its own [qualification record](RELEASE.md).
 
-## Supported environment
+## Environment and visibility
 
-The Windows backend supports Windows 10, Windows Server 2016, and newer
-versions supported by the crate's Rust toolchain. Its atomic-visibility and
-durability contract applies only to ordinary local NTFS volumes.
+The contract covers ordinary files in trusted application-controlled
+directories on local fixed NTFS volumes. Callers coordinate writers and keep
+the destination directory, its ancestors, and the staging namespace stable
+throughout the operation. A package release identifies the actual tested
+Windows versions and configurations. Remote shares, redirected storage,
+non-NTFS filesystems, and reparse-point behavior have no qualification under
+this contract.
 
-The backend may operate on ReFS, FAT, exFAT, SMB shares, cloud-synchronized
-directories, virtual filesystems, and redirected storage, but that use is
-best-effort. The crate does not reject those filesystems at runtime and makes no
-atomicity or durability guarantee for them. A future release may promote a
-filesystem to supported status only after native conformance and interruption
-testing equivalent to the NTFS suite.
+Opening the writer and writing to staging leave the canonical name alone.
+After an abrupt process termination, reopening an initially present
+destination yields either the complete old file or the complete new file.
+An initially absent destination remains absent or yields the complete new
+file. These are empirical visibility expectations for the tested conditions.
+A staging entry, possibly partial, can survive termination. Application
+validation, all writes, and any outer buffering must finish successfully
+before the application requests commit.
 
-The destination directory and its ancestors must be trusted and controlled by
-the application. The crate does not defend against reparse-point substitution,
-directory replacement, hostile namespace mutation, or another process writing
-the same destination concurrently.
+The operation replaces one directory entry. Applications provide any
+coordination needed for multiple writers, locking, or transactions. Path
+validation prevents accidental aliasing and malformed input within the
+supported path forms. The trust boundary excludes hostile namespace changes.
 
-## Atomic writer lifecycle
+## Paths and staging
 
-Opening an `AtomicWriteFile` creates a new staging file in the destination's
-directory. The destination is not opened for truncation and remains unchanged
-until commit.
+- Resolve the destination's relative path once during open and anchor all
+  later operations to that location. Derive the staging path from the same
+  resolved parent. Test that a later current-directory change cannot redirect
+  commit or cleanup. Preserve non-Unicode path units and use NUL-terminated
+  UTF-16 for native calls. Define the supported ordinary and extended-length
+  forms explicitly. Reject unsupported forms before creating anything.
+- Accept an explicit staging name only as a single nonempty ordinary sibling
+  filename. Validate the raw input before normalization so a trailing
+  separator or a dot component cannot silently disappear. Reject embedded
+  NUL, either separator, prefixes, alternate data stream syntax, invalid file
+  characters, reserved device aliases (including aliases with extensions),
+  and trailing dots or spaces. Apply equivalent ordinary-file rules to the
+  destination leaf and reject ambiguous device namespace paths. Preserve
+  legitimate extended-length local paths. Qualify UNC syntax and I/O
+  separately if the API chooses to support them.
+- Establish that neither the primary staging name nor an automatically
+  generated alias can address the destination **before** staging creation.
+  Byte inequality and an existence check are insufficient for an initially
+  absent destination. Cover case folding, Win32 normalization and NTFS 8.3
+  aliases, including a short alias that would only exist after creation.
+  Use provably distinct generated names. For caller-owned staging, an
+  intentionally restricted naming profile is acceptable if it covers every
+  V1 blob name and is documented and tested on a short-name-enabled volume.
+  Reject combinations the implementation cannot establish as distinct.
+  An existence or identity check after creation cannot restore this invariant.
+- Prototype an uppercase, 8.3-compatible generated component with a fixed
+  library prefix and a random remainder, and verify that it never acquires a
+  different short alias. For explicit naming, a candidate profile restricts
+  both leaves to ordinary ASCII names, requires the destination base to
+  exceed eight characters, and rejects case-insensitive equality. This
+  covers V1 blob names and rules out 8.3 aliases as canonical destination
+  names. Qualify the profile on actual NTFS before relying on it.
+- Create staging exclusively with `CREATE_NEW` or an equivalent operation.
+  The writer owns the staging entry only after successful creation. Existing
+  names, aliases, and collisions remain untouched. Bound retries for
+  library-generated collisions. An explicit-name collision surfaces for the
+  caller to handle. No late write, flush, or publication error is a naming
+  collision.
+- Start with the qualified store's exclusive sharing mode and
+  `FILE_FLAG_WRITE_THROUGH`. Release the writer's handle before publication
+  or cleanup. If the API exposes handle duplication, document that all
+  duplicates must be closed before finalization. A safe managed file handle
+  does not furnish a separately reportable close error. Discard reports
+  observable cleanup errors.
 
-On Windows, staging creation must use `CreateFileW` with:
+[Windows naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) ·
+[Relative path resolution](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew) ·
+[Creation, sharing and write-through flags](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
 
-- `CREATE_NEW`, so an existing name is never reused or truncated;
-- write access, plus read access when requested through `OpenOptions`;
-- no sharing while the staging handle is live;
-- `FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH`;
-- a same-directory name selected randomly by the crate or supplied through the
-  validated explicit-name API.
+## Publication and synchronization
 
-Relative paths must be resolved without losing the original destination
-directory. Win32 calls must receive NUL-terminated UTF-16 extended paths. The
-implementation must preserve non-Unicode Windows path units and support local
-extended-length and UNC paths accepted by the host filesystem.
+1. Request staging-file synchronization with `FlushFileBuffers` or a
+   confirmed equivalent.
+2. Release the writer's handle. Keep exclusive cleanup ownership of the
+   staging pathname until publication is attempted or ownership is explicitly
+   relinquished.
+3. Publish with a same-directory native move. The initial baseline uses
+   `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, then adds
+   `MOVEFILE_REPLACE_EXISTING` only when the first call reports an existing
+   destination. That transition selects the existing-destination path. Sharing,
+   access, and ambiguous move failures are returned directly. A single
+   replacing move may replace this sequence only after equivalent native
+   evidence. The operation uses neither delete-then-rename nor cross-volume
+   copy fallback.
 
-The normal writer traits and accessors retain upstream behavior: writes, reads,
-seeks, and metadata operations address the staging file. A cloned underlying
-file handle must be closed before commit on Windows. Because the staging file is
-opened without sharing, a live clone can prevent replacement and produce a
-sharing violation; the clone is outside the atomic lifecycle.
+Windows success means the staging sync and write-through move requests
+returned successfully. The writer does not perform parent-directory sync on
+Windows. The documented copy-and-delete behavior of `MOVEFILE_WRITE_THROUGH`
+does not establish a same-volume directory durability guarantee. Storage
+hardware, system crashes and arbitrary power loss require separate
+substantiation. The blob store's checked directory flush remains an
+application-specific operation.
 
-### Explicit staging names
+[FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) ·
+[MoveFileExW flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
 
-The fork adds:
+## Failure and staging states
 
-```rust
-options.open_with_temporary_name(destination, temporary_name)
-```
+The canonical column assumes the supported environment and coordinated
+writers. “Previous” means the complete old file or absence, as applicable.
 
-`temporary_name` must be exactly one non-empty normal path component. Absolute
-paths, prefixes, `.` and `..`, separators, and names that resolve outside the
-destination directory must be rejected with `InvalidInput`. The file must
-still be created with `CREATE_NEW`; `AlreadyExists` is returned to let a caller
-generate another name. This API changes naming only and must not weaken any
-creation, synchronization, or commit guarantee.
-
-## Commit
-
-The Windows commit sequence is:
-
-1. Call `FlushFileBuffers` on the staging handle after all caller writes.
-2. Close the writer's staging handle before the namespace operation.
-3. Move the staging path over the destination with `MoveFileExW` and
-   `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
-
-The staging file and destination must be in the same directory and therefore
-on the same volume. The backend must not enable cross-volume copy fallback.
-The backend must not implement replacement as delete-then-rename.
-
-On a supported NTFS volume, in the absence of concurrent namespace mutation, a
-process interruption may leave the canonical destination naming either the
-complete old file or the complete new file. The canonical name must not expose
-a file partially written by this crate.
-
-Atomic visibility does not mean compare-and-swap or multi-writer coordination.
-If multiple writers target one destination, the last successful namespace
-operation may win. Users requiring serialization must provide it outside this
-crate.
-
-### Durability of success
-
-A successful commit means:
-
-- all writes to the staging file completed;
-- `FlushFileBuffers` succeeded for the staging file; and
-- the same-volume write-through replacement completed successfully.
-
-These operations request persistence through Windows and the storage stack.
-Success is not a universal guarantee against arbitrary power loss, defective
-filesystems, virtual-disk behavior, controller caches, device firmware, or
-hardware that does not honor flush requests.
-
-The fork does not flush a Windows directory handle and makes no claim that its
-success is equivalent to Unix directory `fsync`. Microsoft documents how to
-obtain directory handles but does not document `FlushFileBuffers` as a
-generally supported directory-handle operation. Applications may perform
-additional namespace synchronization, but it is outside this crate's contract.
-
-## Commit errors and recovery
-
-The upstream-compatible method remains:
-
-```rust
-pub fn commit(self) -> std::io::Result<()>;
-```
-
-Callers that need recovery information use:
-
-```rust
-pub fn commit_detailed(self) -> Result<(), CommitError>;
-
-pub enum CommitOutcome {
-    NotCommitted,
-    Unknown,
-}
-```
-
-`CommitError` must expose its `CommitOutcome`, underlying `io::Error`, and the
-staging path. It must implement `std::error::Error`. The compatibility method
-converts the detailed failure into an `io::Error` whose source retains the
-detailed error for downcasting.
-
-Failures before the replacement syscall, including staging writes and staging
-flush, have outcome `NotCommitted`. The destination is unchanged, although a
-staging file may remain. A replacement failure may be classified
-`NotCommitted` only when the Win32 result and documented error semantics
-establish that the destination was not replaced. All other replacement
-failures must use `Unknown`.
-
-After `Unknown`, callers must inspect or reopen the destination before retrying.
-They must not assume that failure means the old file is canonical.
-
-| Failure point | Canonical destination | Possible staging state |
+| Boundary or result | Canonical name | Staging and recovery |
 | --- | --- | --- |
-| Before staging creation | Old file or absent | None |
-| During staging write | Old file or absent | Incomplete file may remain |
-| Staging flush | Old file or absent | Complete or incomplete file may remain |
-| Before replacement | Old file or absent | Complete staged file may remain |
-| Replacement, `NotCommitted` | Old file or absent | Complete staged file may remain |
-| Replacement, `Unknown` | Complete old or complete new file | May remain or may have been consumed |
-| Successful commit | Complete new file | No staging name |
+| Open fails before acquiring staging ownership | Previous | A pre-existing collision is untouched. |
+| Writing fails, or caller discards or drops before commit | Previous | Explicit discard reports cleanup errors. Drop makes a best-effort cleanup attempt unless the caller has chosen to retain staging. A surviving file may be partial. |
+| Final staging sync fails | Previous | `NotPublished`. A named staging entry may survive according to the documented retention policy. Do not assume its contents are durable or complete. |
+| A publication error proves no publication | Previous | `NotPublished`. Report the possible staging path. |
+| A publication error leaves the result uncertain | Previous or complete new file | `Unknown`. Leave any surviving staging untouched and report the attempted staging path. The caller reopens the canonical name before retrying. |
+| Successful Windows publication | Complete new file | The staging name has been consumed. |
 
-The implementation must not automatically retry replacement. In particular,
-sharing violations may be transient but hidden retries would add unpredictable
-latency and could interact incorrectly with application-level coordination.
+A generic Win32 code such as `ERROR_ACCESS_DENIED` or
+`ERROR_SHARING_VIOLATION` alone does not establish the result of an arbitrary
+failed move. Begin with `Unknown` for publication errors lacking an
+operation-specific basis for stronger classification. Injected pre-effect
+failures verify implementation behavior. They do not prove what the OS
+guarantees. Preserve the raw OS code regardless of outcome. Any path in an
+error is diagnostic and can be missing, reused, or inaccessible at inspection
+time. After opening fails late, release any newly created staging that the
+writer can prove it owns and has not handed back to the caller.
 
-## Discard, drop, and abandoned files
+## Open handles and metadata
 
-`discard(self) -> io::Result<()>` closes and deletes the staging file without
-changing the destination. It reports close or deletion errors.
+Sharing conflicts, active mappings, and executable-image mappings can block
+replacement. `FILE_SHARE_DELETE` permits certain access combinations and does
+not by itself promise a successful replacement. Where replacement succeeds
+with an old handle or mapping still open, observe its original file object
+and verify fresh canonical opens see the new one. Characterize the actual
+outcomes and capture native errors when replacement is rejected.
 
-Dropping an uncommitted writer performs the same cleanup on a best-effort basis
-and ignores cleanup errors. Drop must not panic. Abrupt process termination can
-bypass destructors and leave staging files. The default naming scheme must be
-recognizable and collision-resistant so applications can implement age-gated
-cleanup. The crate itself must not scan or delete unrelated files.
+The new file obtains metadata from staging, including applicable directory
+inheritance at creation. Destination ACLs, owner, timestamps, attributes,
+file identity, encryption and compression state, and alternate data streams
+are outside the preservation contract. A deployment that requires particular
+access controls must arrange safe staging permissions before writing
+sensitive bytes and verify the effective permissions on the resulting file.
+Metadata-preserving replacement would need a separate contract and evidence.
 
-If commit fails, the error's staging path is diagnostic and recoverable state;
-the implementation may attempt cleanup only when doing so does not obscure the
-commit outcome. Callers that require positive cleanup confirmation must use
-`discard` before commit or explicitly remove a path reported by a
-`NotCommitted` error.
+[CreateFileW sharing and security parameters](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) ·
+[ReplaceFileW metadata and failure behavior](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
 
-## Metadata and security descriptors
+## Required native evidence
 
-Replacement installs a new file object. By default, the crate does not promise
-to preserve the destination's ACL, owner, timestamps, file ID, alternate data
-streams, compression state, encryption state, extended attributes, or other
-metadata. The staging file inherits applicable defaults from its parent
-directory.
-
-The Windows backend uses `MoveFileExW`, not `ReplaceFileW`. Metadata-preserving
-replacement may be added only as a separate explicit option because
-`ReplaceFileW` merges security and metadata, requires additional access, has
-distinct partial-failure states, and does not support its nominal write-through
-flag. It must not silently become the default.
-
-## Open handles and sharing
-
-An existing handle to the old destination remains a handle to that old file
-object and may continue to read it after commit. A handle opened through the
-canonical path after a successful commit observes the replacement.
-
-Replacement may fail with `ERROR_SHARING_VIOLATION` when another handle was
-opened without `FILE_SHARE_DELETE` or otherwise conflicts with the required
-access. This is supported Windows behavior, not a crate defect. The crate does
-not invalidate handles, request oplocks, wait for other processes, or provide
-cross-process locking.
-
-## Non-goals
-
-The contract does not include:
-
-- transactions spanning multiple paths;
-- compare-and-swap or destination identity checks;
-- cross-process locks, leases, or fencing;
-- protection against malicious path or reparse-point changes;
-- authentication or integrity checking of file contents;
-- automatic cleanup after abrupt process termination;
-- certified behavior on remote, clustered, or non-NTFS filesystems; or
-- persistence when the operating system, storage stack, or hardware violates
-  successful flush semantics.
-
-## Authoritative Windows references
-
-- [CreateFileW and sharing/write-through behavior](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
-- [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
-- [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
-- [Directory handles](https://learn.microsoft.com/en-us/windows/win32/fileio/obtaining-a-handle-to-a-directory)
-- [ReplaceFileW metadata behavior](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
+- Test absent and existing destinations, both staging-name modes, collisions
+  and alias rejection, absolute and relative paths, a current-directory
+  change in an isolated process, extended-length and non-Unicode paths,
+  access controls, discard, and abandoned staging.
+- Inject failures at creation, staging sync and the move-call boundary.
+  Exercise the initial move and the replace branch. Model both outcomes of
+  ambiguity, move-then-error and failed-without-move, and assert canonical and
+  staging state by reopening. Include a genuine sharing conflict and the
+  mapping cases above. Confirm that the raw error survives conversion.
+- Run deterministic child termination around staging writes, staging sync,
+  publication and after publication. Pair this with a randomized process
+  termination campaign that actually observes successful creations and
+  replacements. Check complete payload candidates and allowed staging states.
+  A kill count by itself is insufficient.
+- Qualify the actual test root as local fixed NTFS and record the volume,
+  short-name configuration relevant to alias tests, runner image, toolchain,
+  command, seed, attempt counts by case, and publication progress. Keep
+  reproduction bundles and durable release evidence. Report skipped
+  functionality tests explicitly. A skipped case cannot substantiate the
+  corresponding contract claim.
