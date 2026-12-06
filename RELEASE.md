@@ -1,8 +1,6 @@
 # Release readiness
 
-The published package is `0.1.2`. This branch prepares `0.1.3` from
-`926f5751a6062c253f820eb3f0f105f68005426a` using the current in-tree
-Windows backend.
+`0.1.3` uses the in-tree Windows backend.
 
 Engineering readiness requires the formatting, feature, test, lint,
 documentation, package, dependency, terminology, compatibility-fixture, and
@@ -45,15 +43,25 @@ replacements with seed
 | `windows-2022` | 10,000 | 2,704 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/46993830152/artifacts/15666442612) |
 | `windows-latest` | 2,000 | 553 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/46993830152/artifacts/15665523013) |
 
-The full release workflow still needs to qualify the `0.1.3` candidate
-with its current dependency lockfile.
+## 0.1.3 Windows qualification
 
-## 0.1.3 candidate validation
+The [full release workflow](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/47697413935)
+passed at `3a56807b273fdab1b94b94dad7c474960a341d18`. The release uses the
+same implementation and dependency lockfile. All 80 reported test roots
+were on local fixed NTFS. Both runners used Rust 1.85.0, Cargo 1.85.0,
+and seed `6840335469060923678`. Both native suites and extracted blocking
+and Tokio consumers passed.
+
+| Runner | Termination attempts | Completed replacements | Evidence |
+| --- | ---: | ---: | --- |
+| `windows-2022` | 10,000 | 4,729 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/47697413935/artifacts/16008271700) |
+| `windows-latest` | 2,000 | 393 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/47697413935/artifacts/16007842325) |
+
+## 0.1.3 local and downstream validation
 
 The Linux workspace and blocking-only tests, Clippy, documentation,
 Rust 1.85 package build, and extracted blocking and Tokio consumer tests
-passed. The standard release script ran in dry-run mode. The release date
-in the changelog is provisional until the candidate has qualified.
+passed.
 
 The rumqtt session-store adapter and downstream consumer suites passed
 against the extracted candidate on Linux at rumqtt revision
@@ -82,9 +90,6 @@ and
   writer characterization, debug/release and feature suites, Clippy, docs, and
   extracted blocking/Tokio consumers passed on both runners.
 
-Before publication, maintainers must still explicitly accept compatibility,
-security-response, documentation, CI, and release-cadence ownership. The
-public API and V1 format must also receive feedback from an external,
-independent application consumer, with actionable feedback resolved and
-affected validation rerun. Publication and external outreach are intentionally
-outside this repository change.
+Maintenance covers compatibility, security response, documentation, CI, and
+release cadence. The automated rumqtt compatibility results above are
+separate from independent consumer feedback on the public API and V1 format.
