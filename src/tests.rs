@@ -557,8 +557,98 @@ async fn streaming_save_reports_staging_failure_while_first_input_read_is_pendin
 }
 
 #[cfg(any(unix, windows))]
+#[test]
+fn blocking_streaming_save_reports_write_failure_before_a_source_stall() {
+    struct ShortThenStall(usize);
+
+    impl Read for ShortThenStall {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "input stalled"));
+            }
+            self.0 -= 1;
+            buffer[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    let root = test_directory();
+    let hook = Arc::new(|stage| {
+        if stage == TestStage::DuringWrite {
+            Err(io::Error::other("injected streaming write failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let core =
+        EngineHandle::open_with_test_hook(root.path(), "streaming", options(), hook).unwrap();
+    let store = BlockingAtomicBlobStore::from_test_core(core);
+    // The first fragment fails in the worker. Enough fragments follow to fill the channel
+    // and observe the worker result before the reader would stall.
+    let mut reader = ShortThenStall(STREAM_CHANNEL_CAPACITY + 2);
+    let error = store.save_from(b"key", &mut reader, 64).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AtomicBlobStoreError::Io {
+                operation: StoreOperation::WriteEnvelope,
+                ..
+            }
+        ),
+        "expected the staging write failure, got {error:?}"
+    );
+}
+
+#[cfg(any(unix, windows))]
 #[tokio::test]
-async fn streaming_save_reports_write_failure_while_eof_probe_is_pending() {
+async fn streaming_save_yields_when_ready_reads_are_highly_fragmented() {
+    use std::future::{Future, poll_fn};
+    use std::task::{Context, Poll};
+
+    struct OneByteAtATime(usize);
+
+    impl AsyncRead for OneByteAtATime {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0 += 1;
+            buffer.put_slice(b"x");
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let root = test_directory();
+    let store = AtomicBlobStore::open(
+        root.path(),
+        "streaming",
+        options().with_max_blob_size(STREAM_CHUNK_SIZE as u64),
+    )
+    .await
+    .unwrap();
+    let mut reader = OneByteAtATime(0);
+    {
+        let save = store.save_from(b"key", &mut reader, STREAM_CHUNK_SIZE as u64);
+        tokio::pin!(save);
+        poll_fn(|context| {
+            assert!(save.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    assert!(
+        (1..=128).contains(&reader.0),
+        "one save poll called the reader {} times",
+        reader.0
+    );
+    store.flush().await.unwrap();
+    assert!(store.load(b"key").await.unwrap().is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn streaming_save_reports_write_failure_while_input_is_pending() {
     let root = test_directory();
     let hook = Arc::new(|stage| {
         if stage == TestStage::DuringWrite {
@@ -570,22 +660,60 @@ async fn streaming_save_reports_write_failure_while_eof_probe_is_pending() {
     let store = AtomicBlobStore::open_with_test_hook(root.path(), "streaming", options(), hook)
         .await
         .unwrap();
-    let mut reader = PayloadThenPendingReader::new(b"new".to_vec());
+    for declared_len in [3, 4] {
+        let mut reader = PayloadThenPendingReader::new(b"new".to_vec());
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.save_from(b"key", &mut reader, declared_len),
+        )
+        .await
+        .expect("the completed worker error must interrupt the pending read")
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AtomicBlobStoreError::Io {
+                operation: StoreOperation::WriteEnvelope,
+                ..
+            }
+        ));
+    }
+}
 
-    let error = tokio::time::timeout(
-        Duration::from_secs(1),
-        store.save_from(b"key", &mut reader, 3),
-    )
-    .await
-    .expect("the completed worker error must interrupt the pending EOF probe")
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        AtomicBlobStoreError::Io {
-            operation: StoreOperation::WriteEnvelope,
-            ..
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn streaming_save_writes_partial_chunk_while_waiting_for_more_input() {
+    use tokio::io::AsyncWriteExt;
+
+    let root = test_directory();
+    let (written, first_payload_write) = oneshot::channel();
+    let written = std::sync::Mutex::new(Some(written));
+    let hook = Arc::new(move |stage| {
+        if stage == TestStage::DuringWrite {
+            let _ = written.lock().unwrap().take().unwrap().send(());
         }
-    ));
+        Ok(())
+    });
+    let store = AtomicBlobStore::open_with_test_hook(root.path(), "streaming", options(), hook)
+        .await
+        .unwrap();
+    let (mut writer, mut reader) = tokio::io::duplex(8);
+    let feed = async {
+        writer.write_all(b"first").await.unwrap();
+        first_payload_write.await.unwrap();
+        writer.write_all(b"second").await.unwrap();
+        writer.shutdown().await.unwrap();
+    };
+
+    let (saved, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(store.save_from(b"key", &mut reader, 11), feed)
+    })
+    .await
+    .expect("a partial chunk must reach the worker before the source resumes");
+    saved.unwrap();
+    assert_eq!(
+        store.load(b"key").await.unwrap().as_deref(),
+        Some(b"firstsecond".as_slice())
+    );
 }
 
 #[cfg(any(unix, windows))]

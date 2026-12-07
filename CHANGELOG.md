@@ -4,8 +4,10 @@
 
 - Avoid zero-filling the payload buffer for complete loads of 4 MiB or larger
   on Linux.
-- Reuse stream input buffers after short reads in both facades and size the
-  streaming validation buffer to the payload for small blobs.
+- Reuse streaming-save buffers after short reads. Tokio also batches ready
+  reads, forwards partial chunks when input stalls, and yields during long
+  runs of short reads.
+- Size the streaming validation buffer to the payload for small blobs.
 - Enable async channel support only when the `tokio` feature is selected.
 
 - Add a local-NTFS-qualified Windows evidence suite with native volume reports,

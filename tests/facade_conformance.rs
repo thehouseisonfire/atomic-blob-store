@@ -110,6 +110,7 @@ struct ScriptedReader {
     position: usize,
     fail_at: Option<usize>,
     first_read_limit: usize,
+    read_limit: usize,
 }
 
 impl ScriptedReader {
@@ -119,7 +120,13 @@ impl ScriptedReader {
             position: 0,
             fail_at,
             first_read_limit: usize::MAX,
+            read_limit: usize::MAX,
         }
+    }
+
+    const fn with_read_limit(mut self, limit: usize) -> Self {
+        self.read_limit = limit;
+        self
     }
 
     #[cfg(feature = "tokio")]
@@ -143,7 +150,12 @@ impl Read for ScriptedReader {
         } else {
             usize::MAX
         };
-        let count = output.len().min(remaining).min(before_failure).min(limit);
+        let count = output
+            .len()
+            .min(remaining)
+            .min(before_failure)
+            .min(limit)
+            .min(self.read_limit);
         output[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
         self.position += count;
         Ok(count)
@@ -157,15 +169,58 @@ impl tokio::io::AsyncRead for ScriptedReader {
         _context: &mut Context<'_>,
         output: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut bytes = vec![0; output.remaining()];
-        match Read::read(&mut *self, &mut bytes) {
+        match Read::read(&mut *self, output.initialize_unfilled()) {
             Ok(count) => {
-                output.put_slice(&bytes[..count]);
+                output.advance(count);
                 Poll::Ready(Ok(()))
             }
             Err(error) => Poll::Ready(Err(error)),
         }
     }
+}
+
+#[test]
+fn blocking_save_preserves_the_old_blob_while_a_partial_read_is_paused() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    struct PausedTail(Option<Sender<()>>, Receiver<()>);
+
+    impl Read for PausedTail {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let Some(reached) = self.0.take() else {
+                return Ok(0);
+            };
+            reached.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            output[0] = b'w';
+            Ok(1)
+        }
+    }
+
+    let root = test_directory();
+    let store =
+        BlockingAtomicBlobStore::open(root.path(), "blocking-paced-save", options()).unwrap();
+    store.save(b"key", b"old".to_vec()).unwrap();
+    let path = store.blob_path(b"key");
+    let old = std::fs::read(&path).unwrap();
+    let (reached, paused) = channel();
+    let (resume, wait) = channel();
+    std::thread::scope(|scope| {
+        let mut source = Cursor::new(b"ne").chain(PausedTail(Some(reached), wait));
+        let store = &store;
+        let save = scope.spawn(move || store.save_from(b"key", &mut source, 3));
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let during = std::fs::read(&path);
+        resume.send(()).unwrap();
+        assert_eq!(during.unwrap(), old);
+        save.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        store.load(b"key").unwrap().as_deref(),
+        Some(b"new".as_slice())
+    );
+    store.close().unwrap();
 }
 
 #[test]
@@ -175,9 +230,10 @@ fn blocking_streaming_boundary_matrix_is_bounded_and_preserves_destination_owner
 
     for size in BOUNDARY_SIZES {
         let key = format!("size-{size}");
-        let payload = vec![size as u8; size];
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let mut source = ScriptedReader::new(payload.clone(), None).with_read_limit(509);
         store
-            .save_from(key.as_bytes(), &mut Cursor::new(&payload), size as u64)
+            .save_from(key.as_bytes(), &mut source, size as u64)
             .unwrap();
         let mut destination = TrackingWriter::default();
         let metadata = store
@@ -238,18 +294,19 @@ fn blocking_streaming_boundary_matrix_is_bounded_and_preserves_destination_owner
         ("eof-within-chunk", CHUNK - 1, CHUNK as u64),
         ("eof-at-boundary", CHUNK, CHUNK as u64 + 1),
     ] {
-        let mut source = Cursor::new(vec![1; payload_size]);
+        let mut source = ScriptedReader::new(vec![1; payload_size], None).with_read_limit(509);
         assert!(
             matches!(
                 store.save_from(name.as_bytes(), &mut source, declared),
-                Err(AtomicBlobStoreError::InputEndedEarly { .. })
+                Err(AtomicBlobStoreError::InputEndedEarly { declared: expected, actual })
+                    if expected == declared && actual == payload_size as u64
             ),
             "{name}"
         );
     }
 
     store.save(b"source-failure", b"old".to_vec()).unwrap();
-    for fail_at in [0, CHUNK] {
+    for fail_at in [0, CHUNK / 2, CHUNK] {
         let payload = vec![3; CHUNK + 1];
         let mut source = ScriptedReader::new(payload.clone(), Some(fail_at));
         assert!(matches!(
@@ -297,13 +354,10 @@ async fn tokio_streaming_boundary_matrix_matches_blocking_contracts() {
 
     for size in BOUNDARY_SIZES {
         let key = format!("size-{size}");
-        let payload = vec![size as u8; size];
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let mut source = ScriptedReader::new(payload.clone(), None).with_read_limit(509);
         store
-            .save_from(
-                key.as_bytes(),
-                &mut Cursor::new(&payload),
-                u64::try_from(size).unwrap(),
-            )
+            .save_from(key.as_bytes(), &mut source, size as u64)
             .await
             .unwrap();
         let mut destination = TrackingWriter::default();
@@ -330,13 +384,14 @@ async fn tokio_streaming_boundary_matrix_matches_blocking_contracts() {
         ("eof-within-chunk", CHUNK - 1, CHUNK as u64),
         ("eof-at-boundary", CHUNK, CHUNK as u64 + 1),
     ] {
-        let mut source = Cursor::new(vec![1; payload_size]);
+        let mut source = ScriptedReader::new(vec![1; payload_size], None).with_read_limit(509);
         assert!(
             matches!(
                 store
                     .save_from(name.as_bytes(), &mut source, declared)
                     .await,
-                Err(AtomicBlobStoreError::InputEndedEarly { .. })
+                Err(AtomicBlobStoreError::InputEndedEarly { declared: expected, actual })
+                    if expected == declared && actual == payload_size as u64
             ),
             "{name}"
         );
@@ -347,7 +402,7 @@ async fn tokio_streaming_boundary_matrix_matches_blocking_contracts() {
         Err(AtomicBlobStoreError::InputHasTrailingData { .. })
     ));
 
-    for fail_at in [0, CHUNK] {
+    for fail_at in [0, CHUNK / 2, CHUNK] {
         let payload = vec![3; CHUNK + 1];
         let mut source = ScriptedReader::new(payload.clone(), Some(fail_at));
         assert!(matches!(

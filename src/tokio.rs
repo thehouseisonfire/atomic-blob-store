@@ -1,17 +1,19 @@
 use std::ffi::OsStr;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{
     AtomicBlobStoreError, AtomicBlobStoreOptions, BlobInspection, BlobMetadata, CleanupReport,
     EngineHandle, LoadStreamEndpoint, Pending, QuarantineInfo, STREAM_CHUNK_SIZE,
     SaveStreamEndpoint, SaveStreamMessage,
 };
+
+const SAVE_READ_POLL_BUDGET: usize = 128;
 
 /// An immediately submitted complete store operation.
 #[must_use = "dropping an operation discards its result but does not cancel accepted work"]
@@ -216,18 +218,45 @@ impl AtomicBlobStore {
         ::tokio::pin!(result);
         let mut read = 0_u64;
         let mut scratch = Vec::new();
+        let mut polls_left = SAVE_READ_POLL_BUDGET;
         while read < declared_len {
             let requested = usize::try_from(declared_len - read)
                 .unwrap_or(usize::MAX)
                 .min(STREAM_CHUNK_SIZE);
             scratch.resize(requested, 0);
-            let read_result = ::tokio::select! {
+            let mut buffer = ReadBuf::new(&mut scratch);
+            let read_batch = poll_fn(|context| {
+                while buffer.remaining() != 0 {
+                    if polls_left == 0 {
+                        // Yield with the partial chunk intact, then check the worker again.
+                        polls_left = SAVE_READ_POLL_BUDGET;
+                        context.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    polls_left -= 1;
+                    let filled = buffer.filled().len();
+                    match Pin::new(&mut *reader).poll_read(context, &mut buffer) {
+                        Poll::Ready(Ok(())) if buffer.filled().len() == filled => {
+                            return Poll::Ready(Ok(true));
+                        }
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Pending if filled == 0 => return Poll::Pending,
+                        // Let the worker write available bytes before waiting for more input.
+                        Poll::Pending => break,
+                    }
+                }
+                Poll::Ready(Ok(false))
+            });
+            let eof = ::tokio::select! {
                 biased;
                 outcome = &mut result => return outcome,
-                outcome = reader.read(&mut scratch) => outcome,
+                outcome = read_batch => outcome,
             };
-            let count = match read_result {
-                Ok(0) => {
+            let count = buffer.filled().len();
+            read += u64::try_from(count).expect("a chunk length always fits in u64");
+            match eof {
+                Ok(true) => {
                     drop(chunks);
                     let _ = result.await;
                     return Err(AtomicBlobStoreError::InputEndedEarly {
@@ -235,14 +264,13 @@ impl AtomicBlobStore {
                         actual: read,
                     });
                 }
-                Ok(count) => count,
+                Ok(false) => {}
                 Err(source) => {
                     drop(chunks);
                     let _ = result.await;
                     return Err(AtomicBlobStoreError::InputIo { source });
                 }
-            };
-            read += u64::try_from(count).expect("a chunk length always fits in u64");
+            }
             if chunks
                 .send_async(SaveStreamMessage::from_read(&mut scratch, count))
                 .await
