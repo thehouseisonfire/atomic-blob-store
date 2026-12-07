@@ -1011,6 +1011,54 @@ fn every_envelope_section_reports_truncation() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn large_complete_load_preserves_payload_and_footer_boundaries() {
+    let payload = vec![0x5a; 4 * 1024 * 1024];
+    let maximum = payload.len() as u64;
+    let mut envelope = encode_envelope(&format(), &payload, maximum).unwrap();
+    assert_eq!(
+        decode_reader(&format(), &mut Cursor::new(&envelope), maximum).unwrap(),
+        payload
+    );
+
+    let payload_end = HEADER_LEN + payload.len();
+    for (end, section) in [
+        (payload_end - 1, EnvelopeSection::Payload),
+        (payload_end, EnvelopeSection::Checksum),
+    ] {
+        assert!(matches!(
+            decode_reader(&format(), &mut Cursor::new(&envelope[..end]), maximum),
+            Err(AtomicBlobStoreError::TruncatedEnvelope { section: found }) if found == section
+        ));
+    }
+
+    struct UnexpectedEofReader;
+    impl Read for UnexpectedEofReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+    let mut reader = Cursor::new(&envelope[..HEADER_LEN + 1]).chain(UnexpectedEofReader);
+    assert!(matches!(
+        decode_reader(&format(), &mut reader, maximum),
+        Err(AtomicBlobStoreError::TruncatedEnvelope {
+            section: EnvelopeSection::Payload
+        })
+    ));
+
+    envelope[payload_end] ^= 1;
+    assert!(matches!(
+        decode_reader(&format(), &mut Cursor::new(&envelope), maximum),
+        Err(AtomicBlobStoreError::ChecksumMismatch { .. })
+    ));
+    envelope.push(0);
+    assert!(matches!(
+        decode_reader(&format(), &mut Cursor::new(&envelope), maximum),
+        Err(AtomicBlobStoreError::TrailingData)
+    ));
+}
+
 #[test]
 fn declared_size_is_checked_before_payload_read_or_allocation() {
     let mut bytes = Vec::from(*TEST_DOMAIN);

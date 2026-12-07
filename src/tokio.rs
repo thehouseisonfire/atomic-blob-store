@@ -215,15 +215,16 @@ impl AtomicBlobStore {
         let result = result.wait_async();
         ::tokio::pin!(result);
         let mut read = 0_u64;
+        let mut scratch = Vec::new();
         while read < declared_len {
             let requested = usize::try_from(declared_len - read)
                 .unwrap_or(usize::MAX)
                 .min(STREAM_CHUNK_SIZE);
-            let mut chunk = vec![0; requested];
+            scratch.resize(requested, 0);
             let read_result = ::tokio::select! {
                 biased;
                 outcome = &mut result => return outcome,
-                outcome = reader.read(&mut chunk) => outcome,
+                outcome = reader.read(&mut scratch) => outcome,
             };
             let count = match read_result {
                 Ok(0) => {
@@ -241,10 +242,9 @@ impl AtomicBlobStore {
                     return Err(AtomicBlobStoreError::InputIo { source });
                 }
             };
-            chunk.truncate(count);
             read += u64::try_from(count).expect("a chunk length always fits in u64");
             if chunks
-                .send_async(SaveStreamMessage::Chunk(chunk))
+                .send_async(SaveStreamMessage::from_read(&mut scratch, count))
                 .await
                 .is_err()
             {

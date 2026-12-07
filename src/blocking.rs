@@ -58,12 +58,13 @@ impl BlockingAtomicBlobStore {
         let SaveStreamEndpoint { chunks, result } =
             self.core.start_save_stream(key, declared_len)?;
         let mut read = 0_u64;
+        let mut scratch = Vec::new();
         while read < declared_len {
             let requested = usize::try_from(declared_len - read)
                 .unwrap_or(usize::MAX)
                 .min(STREAM_CHUNK_SIZE);
-            let mut chunk = vec![0; requested];
-            let count = match reader.read(&mut chunk) {
+            scratch.resize(requested, 0);
+            let count = match reader.read(&mut scratch) {
                 Ok(0) => {
                     drop(chunks);
                     let _ = result.wait();
@@ -79,9 +80,11 @@ impl BlockingAtomicBlobStore {
                     return Err(AtomicBlobStoreError::InputIo { source });
                 }
             };
-            chunk.truncate(count);
             read += u64::try_from(count).expect("a chunk length always fits in u64");
-            if chunks.send(SaveStreamMessage::Chunk(chunk)).is_err() {
+            if chunks
+                .send(SaveStreamMessage::from_read(&mut scratch, count))
+                .is_err()
+            {
                 return result.wait();
             }
         }

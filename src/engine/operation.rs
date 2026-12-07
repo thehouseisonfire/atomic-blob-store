@@ -47,6 +47,17 @@ pub enum SaveStreamMessage {
     Complete,
 }
 
+impl SaveStreamMessage {
+    pub(crate) fn from_read(buffer: &mut Vec<u8>, count: usize) -> Self {
+        // Transfer full buffers directly and keep the scratch space after a short read.
+        Self::Chunk(if count < buffer.len() {
+            buffer[..count].to_vec()
+        } else {
+            std::mem::take(buffer)
+        })
+    }
+}
+
 #[cfg(any(unix, windows))]
 pub fn run_owned_operation(
     config: &StoreConfig,

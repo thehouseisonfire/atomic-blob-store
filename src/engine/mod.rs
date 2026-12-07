@@ -76,7 +76,7 @@ impl<T: Send + 'static> Pending<T> {
         (self.completion)(self.receiver.recv().ok())
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "tokio")]
     pub(crate) async fn wait_async(self) -> Result<T, AtomicBlobStoreError> {
         (self.completion)(self.receiver.recv_async().await.ok())
     }

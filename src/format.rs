@@ -7,6 +7,10 @@ use super::{
     EnvelopeSection, HEADER_LEN, Path, Read, Receiver, STREAM_CHUNK_SIZE, SaveStreamMessage, Seek,
     SeekFrom, Sender, StoreConfig, StoreOperation, Write, ensure_namespace_available, io,
 };
+
+#[cfg(target_os = "linux")]
+const LARGE_PAYLOAD_READ_MIN: usize = 4 * 1024 * 1024;
+
 #[cfg(any(unix, windows))]
 #[cfg_attr(
     not(any(
@@ -288,7 +292,10 @@ pub fn validate_envelope_reader(
 
     let mut actual = crc32c::crc32c(&header);
     let mut remaining = declared;
-    let mut buffer = vec![0; STREAM_CHUNK_SIZE];
+    let buffer_size = usize::try_from(declared)
+        .unwrap_or(usize::MAX)
+        .min(STREAM_CHUNK_SIZE);
+    let mut buffer = vec![0; buffer_size];
     while remaining != 0 {
         let requested = usize::try_from(remaining)
             .unwrap_or(usize::MAX)
@@ -370,8 +377,7 @@ pub fn decode_reader_with_usize_limit(
         .filter(|size| size.checked_add(HEADER_LEN + CHECKSUM_LEN).is_some())
         .ok_or(AtomicBlobStoreError::InvalidPayloadLength { declared })?;
 
-    let mut payload = vec![0; payload_len];
-    read_section(reader, &mut payload, EnvelopeSection::Payload)?;
+    let payload = read_payload(reader, payload_len)?;
     let mut checksum = [0; 4];
     read_section(reader, &mut checksum, EnvelopeSection::Checksum)?;
 
@@ -399,19 +405,48 @@ pub fn decode_reader_with_usize_limit(
 }
 
 #[cfg(any(unix, windows))]
+fn read_payload(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, AtomicBlobStoreError> {
+    #[cfg(target_os = "linux")]
+    if len >= LARGE_PAYLOAD_READ_MIN {
+        // The bounded read can fill spare capacity without zeroing the whole payload first.
+        // The limit keeps the checksum and EOF probe on their existing paths.
+        let mut payload = Vec::with_capacity(len);
+        reader
+            .take(len as u64)
+            .read_to_end(&mut payload)
+            .map_err(|error| envelope_read_error(error, EnvelopeSection::Payload))?;
+        if payload.len() != len {
+            return Err(AtomicBlobStoreError::TruncatedEnvelope {
+                section: EnvelopeSection::Payload,
+            });
+        }
+        return Ok(payload);
+    }
+
+    let mut payload = vec![0; len];
+    read_section(reader, &mut payload, EnvelopeSection::Payload)?;
+    Ok(payload)
+}
+
+#[cfg(any(unix, windows))]
 pub fn read_section(
     reader: &mut impl Read,
     bytes: &mut [u8],
     section: EnvelopeSection,
 ) -> Result<(), AtomicBlobStoreError> {
-    match reader.read_exact(bytes) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            Err(AtomicBlobStoreError::TruncatedEnvelope { section })
-        }
-        Err(source) => Err(AtomicBlobStoreError::Io {
+    reader
+        .read_exact(bytes)
+        .map_err(|error| envelope_read_error(error, section))
+}
+
+#[cfg(any(unix, windows))]
+fn envelope_read_error(source: io::Error, section: EnvelopeSection) -> AtomicBlobStoreError {
+    if source.kind() == io::ErrorKind::UnexpectedEof {
+        AtomicBlobStoreError::TruncatedEnvelope { section }
+    } else {
+        AtomicBlobStoreError::Io {
             operation: StoreOperation::ReadEnvelope,
             source,
-        }),
+        }
     }
 }

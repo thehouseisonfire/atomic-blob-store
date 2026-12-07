@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Avoid zero-filling the payload buffer for complete loads of 4 MiB or larger
+  on Linux.
+- Reuse stream input buffers after short reads in both facades and size the
+  streaming validation buffer to the payload for small blobs.
+- Enable async channel support only when the `tokio` feature is selected.
+
 - Add a local-NTFS-qualified Windows evidence suite with native volume reports,
   deterministic save-phase failures, sharing and already-open-handle coverage,
   and reproducible 2,000-attempt CI/10,000-attempt release interruption

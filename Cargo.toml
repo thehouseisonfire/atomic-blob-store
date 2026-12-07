@@ -35,12 +35,12 @@ exclude = ["docs/"]
 [features]
 default = []
 bench-instrumentation = []
-tokio = ["dep:tokio"]
+tokio = ["dep:tokio", "flume/async"]
 
 [dependencies]
 blake3 = { version = "1.8", features = ["pure"] }
 crc32c = "0.6"
-flume = { version = "0.12", default-features = false, features = ["async"] }
+flume = { version = "0.12", default-features = false }
 thiserror = "2.0.8"
 tokio = { version = "1.40", features = [
     "io-util",

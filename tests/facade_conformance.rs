@@ -109,6 +109,7 @@ struct ScriptedReader {
     bytes: Vec<u8>,
     position: usize,
     fail_at: Option<usize>,
+    first_read_limit: usize,
 }
 
 impl ScriptedReader {
@@ -117,7 +118,14 @@ impl ScriptedReader {
             bytes,
             position: 0,
             fail_at,
+            first_read_limit: usize::MAX,
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    const fn with_short_first_read(mut self) -> Self {
+        self.first_read_limit = 3;
+        self
     }
 }
 
@@ -130,7 +138,12 @@ impl Read for ScriptedReader {
         let before_failure = self
             .fail_at
             .map_or(remaining, |limit| limit.saturating_sub(self.position));
-        let count = output.len().min(remaining).min(before_failure);
+        let limit = if self.position == 0 {
+            self.first_read_limit
+        } else {
+            usize::MAX
+        };
+        let count = output.len().min(remaining).min(before_failure).min(limit);
         output[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
         self.position += count;
         Ok(count)
@@ -387,11 +400,17 @@ async fn blocking_and_tokio_scripts_produce_identical_canonical_bytes() {
     let asynchronous = AtomicBlobStore::open(root.path(), "asynchronous", options())
         .await
         .unwrap();
-    let payload = vec![0x5a; CHUNK + 9];
+    let mut payload = vec![0x5a; CHUNK + 9];
+    payload[..3].copy_from_slice(b"abc");
+    payload[CHUNK + 3..].copy_from_slice(b"uvwxyz");
 
     let blocking_observation = {
         blocking
-            .save_from(b"key", &mut Cursor::new(&payload), payload.len() as u64)
+            .save_from(
+                b"key",
+                &mut ScriptedReader::new(payload.clone(), None).with_short_first_read(),
+                payload.len() as u64,
+            )
             .unwrap();
         let mut destination = TrackingWriter {
             fail_after: None,
@@ -456,7 +475,11 @@ async fn blocking_and_tokio_scripts_produce_identical_canonical_bytes() {
 
     let asynchronous_observation = {
         asynchronous
-            .save_from(b"key", &mut Cursor::new(&payload), payload.len() as u64)
+            .save_from(
+                b"key",
+                &mut ScriptedReader::new(payload.clone(), None).with_short_first_read(),
+                payload.len() as u64,
+            )
             .await
             .unwrap();
         let mut destination = TrackingWriter::default();
@@ -522,5 +545,6 @@ async fn blocking_and_tokio_scripts_produce_identical_canonical_bytes() {
         }
     };
 
+    assert_eq!(blocking_observation.loaded, payload);
     assert_eq!(blocking_observation, asynchronous_observation);
 }
