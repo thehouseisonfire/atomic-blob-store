@@ -16,16 +16,16 @@
 //!
 //! A successful save means the platform backend synchronized its staging file
 //! and completed its same-directory replacement operation. Unix uses
-//! `atomic-write-file`. Windows uses an exclusively created staging file,
-//! `FlushFileBuffers`, and `MoveFileExW` with write-through flags, followed by a
-//! namespace-directory flush that must succeed for the operation to report
-//! success.
+//! `atomic-write-file`. Windows uses `atomic-write-file-xplat` for saves on
+//! paths its writer accepts. The store handles other Windows paths through its
+//! native backend. Both paths flush staging and use `MoveFileExW` with
+//! write-through flags. The store then requires a namespace-directory flush.
 //!
 //! On native local filesystems with rename semantics matching the tested
 //! environments, this design is intended to provide complete old-or-new
 //! canonical-path visibility under process interruption. The Windows evidence
-//! suite qualifies the actual test root as local NTFS, injects deterministic
-//! failures at each native phase, and kills uncooperative child processes at
+//! suite qualifies the actual test root as local NTFS, exercises deterministic
+//! save failures, and kills uncooperative child processes at
 //! randomized times during repeated replacements. That evidence is empirical;
 //! it is not an explicit universal Win32 or cross-filesystem guarantee. ReFS,
 //! FAT/exFAT, SMB, cloud-backed directories, container or virtual volumes, and

@@ -58,6 +58,7 @@ atomic-write-file = "0.3"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+atomic-write-file-xplat = { version = "=0.1.1", default-features = false }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",

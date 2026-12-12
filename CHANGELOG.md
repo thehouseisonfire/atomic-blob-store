@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Use the published `atomic-write-file-xplat` writer for Windows saves on
+  supported paths, with the native backend for other Windows paths.
 - Avoid zero-filling the payload buffer for complete loads of 4 MiB or larger
   on Linux.
 - Reuse streaming-save buffers after short reads. Tokio also batches ready
@@ -14,8 +16,8 @@
   deterministic save-phase failures, sharing and already-open-handle coverage,
   and reproducible 2,000-attempt CI/10,000-attempt release interruption
   campaigns. Pin the release-evidence toolchain to Rust 1.85.0.
-- Inject Windows save failures at the native move-call boundary, add an explicit
-  streaming failure/cancellation state matrix, retain active data and image
+- Exercise Windows commit failure outcomes at the store adapter, cover
+  streaming failure and cancellation states, retain active data and image
   mapping views during replacement, and bound unsupported concurrent-writer
   characterization.
 - Clarify that Windows old-or-new replacement behavior is a local-NTFS,

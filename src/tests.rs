@@ -1660,7 +1660,7 @@ async fn windows_complete_save_failures_have_phase_justified_states() {
 
         let hook = Arc::new(move |stage| {
             if stage == failed_stage {
-                Err(io::Error::other("injected native Windows failure"))
+                Err(io::Error::other("injected Windows save failure"))
             } else {
                 Ok(())
             }
@@ -1694,12 +1694,10 @@ async fn windows_complete_save_failures_have_phase_justified_states() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_move_failures_are_injected_at_the_native_call_boundary() {
+async fn windows_commit_adapter_preserves_errors_and_canonical_states() {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_SHARING_VIOLATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
-
     #[derive(Clone, Copy, Debug)]
     enum Destination {
         Absent,
@@ -1776,21 +1774,16 @@ async fn windows_move_failures_are_injected_at_the_native_call_boundary() {
             initial.close().await.unwrap();
         }
 
-        let operation = Arc::new(move |source: &Path, destination: &Path, flags: u32| {
-            let is_replacing = flags & MOVEFILE_REPLACE_EXISTING != 0;
-            let target_call = match expected_destination {
-                Destination::Absent => !is_replacing,
-                Destination::Present => is_replacing,
-            };
-            if !target_call {
-                return move_file(source, destination, flags);
-            }
-            if matches!(effect, Effect::MoveThenError) {
-                move_file(source, destination, flags)?;
+        let operation = Arc::new(move |writer: atomic_write_file_xplat::AtomicWriteFile| {
+            match effect {
+                Effect::None => {
+                    writer.keep_staging();
+                }
+                Effect::MoveThenError => writer.commit()?,
             }
             Err(io::Error::from_raw_os_error(error_code as i32))
         });
-        let store = AtomicBlobStore::open_with_test_windows_move(
+        let store = AtomicBlobStore::open_with_test_windows_commit(
             root.path(),
             "move-error",
             options(),
@@ -2807,6 +2800,35 @@ async fn windows_extended_length_root_runs_real_store_operations() {
     store.save(key, b"clear".to_vec()).await.unwrap();
     store.clear(key).await.unwrap();
     assert_eq!(store.load(key).await.unwrap(), None);
+    store.close().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_saves_support_a_verbatim_root_with_a_trailing_period() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let temporary = test_directory();
+    let wide = wide_path(temporary.path());
+    let root = PathBuf::from(OsString::from_wide(&wide[..wide.len() - 1])).join("verbatim.");
+    std::fs::create_dir(&root).unwrap();
+
+    let blocking = BlockingAtomicBlobStore::open(&root, "blobs", options()).unwrap();
+    blocking.save(b"key", b"old".to_vec()).unwrap();
+    blocking.close().unwrap();
+
+    let store = AtomicBlobStore::open(&root, "blobs", options())
+        .await
+        .unwrap();
+    store
+        .save_from(b"key", &mut Cursor::new(b"new"), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load(b"key").await.unwrap().as_deref(),
+        Some(b"new".as_slice())
+    );
     store.close().await.unwrap();
 }
 
