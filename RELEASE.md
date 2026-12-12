@@ -32,6 +32,24 @@ every kill overlapped `MoveFileExW`, and a successful Windows
 namespace-directory flush is an additional checked request, not a documented
 equivalent of Unix directory `fsync`.
 
+## 0.1.4 release qualification
+
+[Run 49009098667](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49009098667)
+passed for release candidate `f6f06e38e8c2aa396eb306d5065e93b1e77d8cb2` on
+both Windows runners. The native suites and extracted blocking and Tokio
+consumers passed. All 80 environment reports identified local fixed NTFS
+roots. Both runners used Rust 1.85.0
+(`4d91de4e48198da2e33413efdcd9cd2cc0c46688`), Cargo 1.85.0
+(`d73d2caf9 2024-12-31`), and seed `6840335469060923678`.
+
+| Runner | Create attempts | Replace attempts | Observed completed replacements | Evidence |
+| --- | ---: | ---: | ---: | --- |
+| `windows-2022` | 2,000 | 8,000 | 3,395 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49009098667/artifacts/16632435760) |
+| `windows-latest` | 400 | 1,600 | 598 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49009098667/artifacts/16632047038) |
+
+The Rust 1.85 Linux workspace and blocking-only tests, Clippy, documentation,
+packaged consumers, and crates.io publish dry run also passed.
+
 ## 2026-12-12 Windows writer migration qualification
 
 The [native migration workflow](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49005702412)
