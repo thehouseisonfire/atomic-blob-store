@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.4] - Unreleased
 
 - Use the published `atomic-write-file-xplat` writer for Windows saves on
   supported paths, with the native backend for other Windows paths.
@@ -12,12 +12,14 @@
 - Size the streaming validation buffer to the payload for small blobs.
 - Enable async channel support only when the `tokio` feature is selected.
 
+## [0.1.3] - 2026-12-06
+
 - Add a local-NTFS-qualified Windows evidence suite with native volume reports,
   deterministic save-phase failures, sharing and already-open-handle coverage,
   and reproducible 2,000-attempt CI/10,000-attempt release interruption
   campaigns. Pin the release-evidence toolchain to Rust 1.85.0.
-- Exercise Windows commit failure outcomes at the store adapter, cover
-  streaming failure and cancellation states, retain active data and image
+- Inject Windows save failures at the native move-call boundary, add an explicit
+  streaming failure/cancellation state matrix, retain active data and image
   mapping views during replacement, and bound unsupported concurrent-writer
   characterization.
 - Clarify that Windows old-or-new replacement behavior is a local-NTFS,

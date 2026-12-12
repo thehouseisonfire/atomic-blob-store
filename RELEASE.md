@@ -1,10 +1,8 @@
 # Release readiness
 
-The package remains independently versioned at `0.1.0`. On 2026-07-25,
-`cargo search atomic-blob-store` returned no match and `cargo info
-atomic-blob-store` reported that the package was absent from the crates.io
-index. This is a point-in-time availability check, not a reservation; only a
-successful publication reserves a name.
+`0.1.4` uses `atomic-write-file-xplat` 0.1.1 for Windows saves on
+paths its writer accepts. The native save backend handles other Windows
+paths, such as UNC. The store reads V1 blobs written by earlier releases.
 
 Engineering readiness requires the formatting, feature, test, lint,
 documentation, package, dependency, terminology, compatibility-fixture, and
@@ -33,6 +31,37 @@ not substantiate the interruption contract. Stress timing does not prove that
 every kill overlapped `MoveFileExW`, and a successful Windows
 namespace-directory flush is an additional checked request, not a documented
 equivalent of Unix directory `fsync`.
+
+## 2026-12-12 Windows writer migration qualification
+
+The [native migration workflow](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49005702412)
+qualified commit `6afd027be4d15c00ec7374afce6fc9b2526e34f7` with
+`atomic-write-file-xplat` 0.1.1 from crates.io. All 80 environment reports
+identified local fixed NTFS test roots. Both jobs used the
+`x86_64-pc-windows-msvc` build of Rust 1.85.0
+(`4d91de4e48198da2e33413efdcd9cd2cc0c46688`), Cargo 1.85.0
+(`d73d2caf9 2024-12-31`), and seed `6840335469060923678`.
+
+| Runner | Create attempts | Replace attempts | Observed completed replacements | Evidence |
+| --- | ---: | ---: | ---: | --- |
+| `windows-2022` | 2,000 | 8,000 | 4,911 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49005702412/artifacts/16629914128) |
+| `windows-latest` | 400 | 1,600 | 981 | [Artifact](https://github.com/thehouseisonfire/atomic-blob-store/actions/runs/49005702412/artifacts/16630537384) |
+
+The native suites and extracted blocking and Tokio package consumers passed.
+The baseline `291e2693a8a85d33d5e967d9d3fe9d3382d0adce` and candidate read
+each other's canonical blobs and agreed on which staging files cleanup
+could remove. The migration commit was merged with the same tree.
+
+The comparison used the same volume and included synchronization. Each range
+is the p50 across two batches of 50 replacements per build. The results
+showed no consistent latency regression on the hosted runners.
+
+| Runner | Save workload | Baseline p50 | Candidate p50 |
+| --- | --- | ---: | ---: |
+| `windows-2022` | 4 KiB complete | 19.33–19.92 ms | 19.26–19.43 ms |
+| `windows-2022` | 4 MiB streaming | 229.44–231.01 ms | 224.55–228.38 ms |
+| `windows-latest` | 4 KiB complete | 19.43–20.89 ms | 18.79–19.95 ms |
+| `windows-latest` | 4 MiB streaming | 223.71–241.16 ms | 226.30–228.81 ms |
 
 ## 2026-08-13 Windows qualification evidence
 
