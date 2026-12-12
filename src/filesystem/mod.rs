@@ -12,7 +12,11 @@ use super::{
     envelope_header, io, write_stream_envelope,
 };
 #[cfg(windows)]
+mod windows_writer;
+#[cfg(windows)]
 use std::time::SystemTime;
+#[cfg(windows)]
+use windows_writer::WindowsSaveWriter;
 #[cfg(any(unix, windows))]
 pub fn initialize_platform(
     mut root: PathBuf,
@@ -91,7 +95,7 @@ pub fn initialize_platform(
         #[cfg(all(test, any(unix, windows)))]
         hook: None,
         #[cfg(all(test, windows))]
-        windows_move: None,
+        windows_commit: None,
         #[cfg(feature = "bench-instrumentation")]
         benchmark_events: None,
     })
@@ -516,46 +520,6 @@ pub(crate) fn move_file(source: &Path, destination: &Path, flags: u32) -> Result
 }
 
 #[cfg(windows)]
-fn move_windows_save_file(
-    _config: &StoreConfig,
-    source: &Path,
-    destination: &Path,
-    flags: u32,
-) -> Result<(), io::Error> {
-    #[cfg(test)]
-    if let Some(operation) = &_config.windows_move {
-        return operation(source, destination, flags);
-    }
-    move_file(source, destination, flags)
-}
-
-#[cfg(windows)]
-fn commit_windows_staging(
-    config: &StoreConfig,
-    staging: &Path,
-    destination: &Path,
-) -> Result<(), AtomicBlobStoreError> {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    match move_windows_save_file(config, staging, destination, MOVEFILE_WRITE_THROUGH) {
-        Ok(()) => Ok(()),
-        Err(error) if matches!(error.raw_os_error(), Some(code) if (code as u32) == ERROR_FILE_EXISTS || (code as u32) == ERROR_ALREADY_EXISTS) => {
-            move_windows_save_file(
-                config,
-                staging,
-                destination,
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-            .map_err(|source| AtomicBlobStoreError::AtomicCommit { source })
-        }
-        Err(source) => Err(AtomicBlobStoreError::AtomicCommit { source }),
-    }
-}
-
-#[cfg(windows)]
 pub(crate) fn delete_file(path: &Path) -> Result<(), io::Error> {
     let path = wide_path(path);
     // SAFETY: the pointer references a NUL-terminated wide string for the call.
@@ -614,155 +578,6 @@ pub(crate) fn sync_windows_directory(config: &StoreConfig) -> Result<(), io::Err
     #[cfg(test)]
     if let Some(hook) = &config.hook {
         hook(TestStage::AfterDirectorySync)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn create_windows_staging(
-    _config: &StoreConfig,
-    path: &Path,
-    header: &[u8],
-    payload: &[u8],
-    checksum: &[u8],
-) -> Result<(), AtomicBlobStoreError> {
-    use std::io::Write;
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, FlushFileBuffers,
-    };
-
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::BeforeAtomicOpen,
-        StoreOperation::OpenAtomicWriter,
-    )?;
-    let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated; null security attributes deliberately inherit the directory ACL.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(AtomicBlobStoreError::Io {
-            operation: StoreOperation::OpenAtomicWriter,
-            source: io::Error::last_os_error(),
-        });
-    }
-    // SAFETY: the successful CreateFileW call returned an owned handle.
-    let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let mut write_section = |section| {
-        file.write_all(section)
-            .map_err(|source| AtomicBlobStoreError::Io {
-                operation: StoreOperation::WriteEnvelope,
-                source,
-            })
-    };
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::BeforeHeaderWrite,
-        StoreOperation::WriteEnvelope,
-    )?;
-    write_section(header)?;
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::DuringWrite,
-        StoreOperation::WriteEnvelope,
-    )?;
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::BeforePayloadWrite,
-        StoreOperation::WriteEnvelope,
-    )?;
-    write_section(payload)?;
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::BeforeChecksumWrite,
-        StoreOperation::WriteEnvelope,
-    )?;
-    write_section(checksum)?;
-    #[cfg(test)]
-    hit_test_stage(
-        _config,
-        TestStage::BeforeStagingFlush,
-        StoreOperation::WriteEnvelope,
-    )?;
-    // SAFETY: the file still owns a live handle.
-    if unsafe { FlushFileBuffers(handle) } == 0 {
-        return Err(AtomicBlobStoreError::Io {
-            operation: StoreOperation::WriteEnvelope,
-            source: io::Error::last_os_error(),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn create_windows_streaming_staging(
-    config: &StoreConfig,
-    path: &Path,
-    declared_len: u64,
-    chunks: &mut Receiver<SaveStreamMessage>,
-) -> Result<(), AtomicBlobStoreError> {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, FlushFileBuffers,
-    };
-
-    #[cfg(test)]
-    hit_test_stage(
-        config,
-        TestStage::BeforeAtomicOpen,
-        StoreOperation::OpenAtomicWriter,
-    )?;
-    let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated; null security attributes deliberately inherit the directory ACL.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(AtomicBlobStoreError::Io {
-            operation: StoreOperation::OpenAtomicWriter,
-            source: io::Error::last_os_error(),
-        });
-    }
-    // SAFETY: the successful CreateFileW call returned an owned handle.
-    let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
-    write_stream_envelope(config, &mut file, declared_len, chunks)?;
-    #[cfg(test)]
-    hit_test_stage(
-        config,
-        TestStage::BeforeStagingFlush,
-        StoreOperation::WriteEnvelope,
-    )?;
-    // SAFETY: the file still owns a live handle.
-    if unsafe { FlushFileBuffers(handle) } == 0 {
-        return Err(AtomicBlobStoreError::Io {
-            operation: StoreOperation::WriteEnvelope,
-            source: io::Error::last_os_error(),
-        });
     }
     Ok(())
 }
@@ -835,11 +650,94 @@ pub(crate) fn refresh_windows_clear_age(path: &Path) -> Result<(), io::Error> {
 }
 
 #[cfg(windows)]
+fn open_windows_writer(
+    _config: &StoreConfig,
+    path: &Path,
+    retain_on_sync_error: bool,
+) -> Result<WindowsSaveWriter, AtomicBlobStoreError> {
+    #[cfg(test)]
+    hit_test_stage(
+        _config,
+        TestStage::BeforeAtomicOpen,
+        StoreOperation::OpenAtomicWriter,
+    )?;
+    let leaf = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or(AtomicBlobStoreError::UnexpectedFileType)?;
+    loop {
+        let identifier = random_identifier()?;
+        let staging = format!("{leaf}.tmp-v1.save.{identifier}");
+        match WindowsSaveWriter::open(path, &staging, retain_on_sync_error) {
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => {
+                return result.map_err(|source| AtomicBlobStoreError::Io {
+                    operation: StoreOperation::OpenAtomicWriter,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn finish_windows_save(
+    config: &StoreConfig,
+    writer: WindowsSaveWriter,
+    path: &Path,
+    _complete_save: bool,
+) -> Result<(), AtomicBlobStoreError> {
+    #[cfg(test)]
+    {
+        if let Err(error) = hit_test_stage(
+            config,
+            TestStage::BeforeStagingFlush,
+            StoreOperation::WriteEnvelope,
+        ) {
+            if _complete_save {
+                writer.keep_staging();
+            }
+            return Err(error);
+        }
+        if let Err(error) = hit_test_stage(
+            config,
+            TestStage::BeforeCommit,
+            StoreOperation::WriteEnvelope,
+        ) {
+            writer.keep_staging();
+            return Err(error);
+        }
+        if let Err(source) = config
+            .hook
+            .as_ref()
+            .map_or(Ok(()), |hook| hook(TestStage::CommitError))
+        {
+            writer.keep_staging();
+            return Err(AtomicBlobStoreError::AtomicCommit { source });
+        }
+    }
+
+    writer.commit(config, path)?;
+
+    #[cfg(test)]
+    hit_test_stage(
+        config,
+        TestStage::AfterCommit,
+        StoreOperation::WriteEnvelope,
+    )?;
+    sync_windows_directory(config).map_err(|source| AtomicBlobStoreError::Io {
+        operation: StoreOperation::SyncNamespaceDirectory,
+        source,
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn save_blob(
     config: &StoreConfig,
     path: &Path,
     payload: &[u8],
 ) -> Result<(), AtomicBlobStoreError> {
+    use std::io::Write;
     #[cfg(test)]
     hit_test_stage(
         config,
@@ -853,52 +751,49 @@ pub(crate) fn save_blob(
         TestStage::AfterEnvelope,
         StoreOperation::WriteEnvelope,
     )?;
-    let hash = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .ok_or(AtomicBlobStoreError::UnexpectedFileType)?;
-    loop {
-        let identifier = random_identifier()?;
-        let staging = config.namespace.join(format!(
-            "{hash}{}.tmp-v1.save.{identifier}",
-            config.format.filename_suffix()
-        ));
-        match create_windows_staging(config, &staging, &header, payload, &checksum) {
-            Ok(()) => {}
-            Err(AtomicBlobStoreError::Io { source, .. })
-                if source.kind() == io::ErrorKind::AlreadyExists =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
+    let mut writer = open_windows_writer(config, path, true)?;
+    let result = (|| {
+        let mut write_section = |section| {
+            writer
+                .write_all(section)
+                .map_err(|source| AtomicBlobStoreError::Io {
+                    operation: StoreOperation::WriteEnvelope,
+                    source,
+                })
+        };
         #[cfg(test)]
         hit_test_stage(
             config,
-            TestStage::BeforeCommit,
+            TestStage::BeforeHeaderWrite,
             StoreOperation::WriteEnvelope,
         )?;
-        #[cfg(test)]
-        if let Err(source) = config
-            .hook
-            .as_ref()
-            .map_or(Ok(()), |hook| hook(TestStage::CommitError))
-        {
-            return Err(AtomicBlobStoreError::AtomicCommit { source });
-        }
-        commit_windows_staging(config, &staging, path)?;
+        write_section(&header)?;
         #[cfg(test)]
         hit_test_stage(
             config,
-            TestStage::AfterCommit,
+            TestStage::DuringWrite,
             StoreOperation::WriteEnvelope,
         )?;
-        sync_windows_directory(config).map_err(|source| AtomicBlobStoreError::Io {
-            operation: StoreOperation::SyncNamespaceDirectory,
-            source,
-        })?;
-        return Ok(());
+        #[cfg(test)]
+        hit_test_stage(
+            config,
+            TestStage::BeforePayloadWrite,
+            StoreOperation::WriteEnvelope,
+        )?;
+        write_section(payload)?;
+        #[cfg(test)]
+        hit_test_stage(
+            config,
+            TestStage::BeforeChecksumWrite,
+            StoreOperation::WriteEnvelope,
+        )?;
+        write_section(&checksum)
+    })();
+    if let Err(error) = result {
+        writer.keep_staging();
+        return Err(error);
     }
+    finish_windows_save(config, writer, path, true)
 }
 
 #[cfg(windows)]
@@ -921,55 +816,9 @@ pub(crate) fn save_blob_from_receiver(
         TestStage::AfterEnvelope,
         StoreOperation::WriteEnvelope,
     )?;
-    let hash = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .ok_or(AtomicBlobStoreError::UnexpectedFileType)?;
-    loop {
-        let identifier = random_identifier()?;
-        let staging = config.namespace.join(format!(
-            "{hash}{}.tmp-v1.save.{identifier}",
-            config.format.filename_suffix()
-        ));
-        match create_windows_streaming_staging(config, &staging, declared_len, chunks) {
-            Ok(()) => {}
-            Err(AtomicBlobStoreError::Io { source, .. })
-                if source.kind() == io::ErrorKind::AlreadyExists =>
-            {
-                continue;
-            }
-            Err(error) => {
-                let _ = delete_file(&staging);
-                return Err(error);
-            }
-        }
-        #[cfg(test)]
-        hit_test_stage(
-            config,
-            TestStage::BeforeCommit,
-            StoreOperation::WriteEnvelope,
-        )?;
-        #[cfg(test)]
-        if let Err(source) = config
-            .hook
-            .as_ref()
-            .map_or(Ok(()), |hook| hook(TestStage::CommitError))
-        {
-            return Err(AtomicBlobStoreError::AtomicCommit { source });
-        }
-        commit_windows_staging(config, &staging, path)?;
-        #[cfg(test)]
-        hit_test_stage(
-            config,
-            TestStage::AfterCommit,
-            StoreOperation::WriteEnvelope,
-        )?;
-        sync_windows_directory(config).map_err(|source| AtomicBlobStoreError::Io {
-            operation: StoreOperation::SyncNamespaceDirectory,
-            source,
-        })?;
-        return Ok(());
-    }
+    let mut writer = open_windows_writer(config, path, false)?;
+    write_stream_envelope(config, &mut writer, declared_len, chunks)?;
+    finish_windows_save(config, writer, path, false)
 }
 
 #[cfg(windows)]

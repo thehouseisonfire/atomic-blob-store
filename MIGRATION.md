@@ -28,6 +28,11 @@ matches the current permission policy, directory-relative behavior, and sync
 sequence. A Windows-only adoption is a valid endpoint if changing Unix offers
 little value or weakens proven semantics.
 
+The Windows adapter pins the published `atomic-write-file-xplat` 0.1.1.
+It uses the native backend on paths the writer rejects during validation,
+such as UNC paths. Once staging is created, that backend owns the operation
+through commit or cleanup.
+
 - Keep envelope generation and validation in the store. Complete saves write
   header, payload, and checksum. Streaming saves use the existing bounded
   envelope writer and reach commit only after the length and EOF checks and
@@ -108,7 +113,9 @@ its original assertion and which layer owns it.
   local NTFS for the exact candidate commit, including both Windows runners.
   Use the dependency's native evidence for its own failure claims. The
   store soak additionally validates V1 envelopes, stream acceptance and
-  store-level namespace handling.
+  store-level namespace handling. Set the Windows workflow's
+  `writer_baseline` input to the baseline commit to run same-volume
+  interoperability and timing comparisons.
 - Run per-key FIFO, cross-key progress, flush and close, model tests, and
   packaged blocking and Tokio consumer suites. On Unix also verify
   permissions and post-rename sync error handling.
