@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.4] - Unreleased
+## [0.1.4] - 2026-12-12
 
 - Use the published `atomic-write-file-xplat` writer for Windows saves on
   supported paths, with the native backend for other Windows paths.
